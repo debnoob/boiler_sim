@@ -82,6 +82,7 @@ export interface NexusStore {
   mode: OperatingMode;
   anomalyScore: number;
   anomalyIsAnomaly: boolean;
+  lastTelemetryAt: number | null;
   setHeartbeat: (tags: TelemetryTags, degradation: number, mode: string) => void;
   setAnomalyScore: (payload: AnomalyPayload) => void;
   setMode: (mode: string) => void;
@@ -138,7 +139,6 @@ export interface NexusStore {
   // AI chat
   aiStatus: AiStatus;
   chatMessages: ChatMessage[];
-  woCount: number;
   setAiStatus: (s: AiStatus) => void;
   addChatMessage: (msg: ChatMessage) => void;
   removeChatMessage: (id: string) => void;
@@ -160,6 +160,7 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
   mode: 'NORMAL',
   anomalyScore: 0,
   anomalyIsAnomaly: false,
+  lastTelemetryAt: null,
 
   setHeartbeat: (tags, degradation, mode) => {
     const state = get();
@@ -193,7 +194,7 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
     const newScatter: ScatterPoint[] = [...state.scatterData, { x: tags.fuel_flow, y: tags.steam_flow }];
     if (newScatter.length > MAX_SCATTER_POINTS) newScatter.shift();
 
-    let healthHistory = [...state.healthHistory, { t: now, v: tags.tube_health }];
+    const healthHistory = [...state.healthHistory, { t: now, v: tags.tube_health }];
     if (healthHistory.length > MAX_HEALTH_HISTORY) healthHistory.shift();
 
     let forecastDeadline: number | null = null;
@@ -252,6 +253,7 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
       tags,
       degradationFactor: degradation,
       mode: (mode as OperatingMode) || 'NORMAL',
+      lastTelemetryAt: Date.now(),
       msgCount: state.msgCount + 1,
       heartbeatCount: state.heartbeatCount + 1,
       performanceSeries: perfSeries,
@@ -406,8 +408,6 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
     content: 'Online and monitoring **BOILER-01** in real time via **MQTT**.\n\nI ingest live telemetry every second — **steam pressure**, **drum level**, **combustion efficiency**, and **tube health**. When an anomaly is detected, I auto-generate an **incident card** with a diagnosis and recommended action.\n\nUse the quick-prompt chips below, or ask me anything about the plant.',
     timestamp: 'System · Just now',
   }],
-  woCount: 47820,
-
   setAiStatus: (s) => set({ aiStatus: s }),
 
   addChatMessage: (msg) => {
@@ -423,8 +423,6 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
   },
 
   setDiagnosis: (data) => {
-    const state = get();
-    const woCount = state.woCount + 1;
     const msg: ChatMessage = {
       id: `diag-${Date.now()}`,
       type: data.type === 'asset_flags' ? 'diagnosis' : 'diagnosis',
@@ -435,7 +433,7 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
     set((s) => {
       const messages = [...s.chatMessages, msg];
       while (messages.length > MAX_CHAT_MSGS) messages.shift();
-      return { chatMessages: messages, woCount };
+      return { chatMessages: messages };
     });
   },
 
@@ -449,9 +447,7 @@ export const useNexusStore = create<NexusStore>((set, get) => ({
           : data.type === 'maintenance_priorities' ? 'maintenance_priorities'
           : data.type === 'learning_feedback' ? 'learning_feedback'
           : 'ai',
-        content: data.type === 'learning_feedback'
-          ? (data.accepted === false ? 'Feedback ignored' : 'Feedback noted')
-          : data.answer || data.response || '',
+        content: data.answer || data.response || '',
         timestamp: new Date().toLocaleTimeString(),
         data,
       };

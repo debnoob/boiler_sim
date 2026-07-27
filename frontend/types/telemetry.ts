@@ -106,7 +106,7 @@ export interface DiagnosisPayload {
   probable_cause?: string;
   severity: string;
   explanation?: string;
-  recommended_action?: string | any;
+  recommended_action?: string | unknown;
   confidence?: number;
   pattern_note?: string | null;
   deviated_sensors?: DeviatedSensor[];
@@ -145,6 +145,7 @@ export interface AiResponsePayload {
   interpretation_contract?: Record<string, unknown>;
   validation_issues?: string[];
   accepted?: boolean;
+  status?: 'candidate' | 'active' | 'rejected';
   reason?: string;
   rule_id?: number;
   source?: string;

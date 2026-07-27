@@ -1,153 +1,119 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
-import { X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNexusStore } from '@/lib/store';
 import { AiChat } from './AiChat';
+
+const DIALOG_ID = 'boiler-ai-assistant';
 
 export function ChatWidget() {
   const [open, setOpen] = useState(false);
   const [unread, setUnread] = useState(0);
-  const [pulse, setPulse] = useState(false);
   const prevAiCountRef = useRef(0);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const fabRef = useRef<HTMLButtonElement>(null);
   const { chatMessages, aiStatus } = useNexusStore();
 
-  /* Track new AI/diagnosis messages that arrive while the widget is closed */
+  const closePanel = useCallback(() => {
+    setOpen(false);
+    window.requestAnimationFrame(() => fabRef.current?.focus());
+  }, []);
+
+  const openPanel = () => {
+    setUnread(0);
+    setOpen(true);
+  };
+
+  /* Track new incident/report messages while the operator has the dialog closed. */
   useEffect(() => {
     const aiCount = chatMessages.filter(
-      m => m.type === 'diagnosis' || m.type === 'shift_report'
+      message => message.type === 'diagnosis' || message.type === 'shift_report',
     ).length;
 
     if (!open && aiCount > prevAiCountRef.current) {
-      const newOnes = aiCount - prevAiCountRef.current;
-      setUnread(u => u + newOnes);
-      setPulse(true);
-      const t = setTimeout(() => setPulse(false), 2000);
-      return () => clearTimeout(t);
+      setUnread(unreadCount => unreadCount + aiCount - prevAiCountRef.current);
     }
     prevAiCountRef.current = aiCount;
   }, [chatMessages, open]);
 
-  const handleToggle = () => {
-    if (!open) setUnread(0);
-    setOpen(o => !o);
-  };
+  useEffect(() => {
+    if (!open) return;
+
+    const panel = panelRef.current;
+    const focusInitial = window.setTimeout(() => {
+      panel?.querySelector<HTMLElement>('.ai-close-button')?.focus();
+    }, 0);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closePanel();
+        return;
+      }
+      if (event.key !== 'Tab' || !panel) return;
+
+      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      )).filter(element => !element.hasAttribute('hidden'));
+      if (!focusable.length) return;
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(focusInitial);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [closePanel, open]);
 
   const isAnalyzing = aiStatus === 'analyzing';
 
   return (
     <>
-      {/* ── Panel ──────────────────────────────────────────── */}
-      <div
-        className="chat-widget-panel"
-        aria-hidden={!open}
-        style={{
-          position: 'fixed',
-          bottom: 88,
-          right: 24,
-          width: 420,
-          maxWidth: 'calc(100vw - 48px)',
-          /* let the panel fill available height on small screens */
-          maxHeight: 'calc(100vh - 108px)',
-          zIndex: 999,
-          /* spring-like entrance */
-          opacity: open ? 1 : 0,
-          transform: open ? 'scale(1) translateY(0)' : 'scale(0.96) translateY(18px)',
-          pointerEvents: open ? 'auto' : 'none',
-          transition: open
-            ? 'opacity 0.18s ease, transform 0.28s cubic-bezier(0.34,1.36,0.64,1)'
-            : 'opacity 0.15s ease, transform 0.15s ease',
-          transformOrigin: 'bottom right',
-          borderRadius: 18,
-          overflow: 'hidden',
-          boxShadow: '0 30px 70px -14px rgba(0,0,0,0.78), 0 0 0 1px rgba(6,182,212,0.24), 0 0 38px rgba(6,182,212,0.14)',
-          backdropFilter: 'blur(18px) saturate(1.08)',
-          WebkitBackdropFilter: 'blur(18px) saturate(1.08)',
-        }}
-      >
-        {/* Close button strip removed as requested */}
+      {open && (
+        <div
+          ref={panelRef}
+          id={DIALOG_ID}
+          className="chat-widget-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-label="BOILER-01 AI assistant"
+        >
+          <AiChat variant="floating" onClose={closePanel} />
+        </div>
+      )}
 
-        <AiChat variant="floating" />
-      </div>
+      {!open && (
+        <button
+          ref={fabRef}
+          type="button"
+          onClick={openPanel}
+          aria-label="Open BOILER-01 AI assistant"
+          aria-haspopup="dialog"
+          aria-controls={DIALOG_ID}
+          aria-expanded={false}
+          className="chat-fab"
+        >
+          <img src="/logo.png" alt="" aria-hidden="true" className="chat-fab-logo" />
 
-      {/* ── FAB toggle ─────────────────────────────────────── */}
-      <button
-        onClick={handleToggle}
-        aria-label={open ? 'Close AI chat' : 'Open AI chat'}
-        style={{
-          position: 'fixed',
-          bottom: 24,
-          right: 24,
-          zIndex: 1000,
-          width: 56,
-          height: 56,
-          borderRadius: '50%',
-          background: open
-            ? 'var(--bg-elevated)'
-            : 'linear-gradient(140deg, #0e7490 0%, #06b6d4 50%, #a78bfa 100%)',
-          border: `2px solid ${open ? 'var(--bd-inner)' : 'rgba(6,182,212,0.46)'}`,
-          color: open ? 'var(--tx-secondary)' : '#ecfeff',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          cursor: 'pointer',
-          boxShadow: open
-            ? '0 4px 14px rgba(0,0,0,0.4)'
-            : '0 8px 28px rgba(6,182,212,0.42), 0 2px 8px rgba(0,0,0,0.35)',
-          transition: 'all 0.2s ease',
-          outline: 'none',
-          /* pulse ring when AI is analyzing */
-          animation: (isAnalyzing && !open) ? 'fabPulse 1.6s ease-in-out infinite' : 'none',
-        }}
-      >
-        {open
-          ? <X size={20} strokeWidth={2.5} />
-          : <img src="/logo.png" alt="Chat" style={{ width: 28, height: 28, objectFit: 'contain', borderRadius: 6 }} />
-        }
+          {unread > 0 && (
+            <span className="chat-fab-unread" aria-label={unread + ' unread AI updates'}>
+              {unread}
+            </span>
+          )}
 
-        {/* Unread badge */}
-        {!open && unread > 0 && (
-          <span style={{
-            position: 'absolute',
-            top: -5, right: -5,
-            minWidth: 20, height: 20,
-            borderRadius: 99,
-            background: '#ef4444',
-            color: '#fff',
-            fontSize: 10,
-            fontWeight: 800,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '0 4px',
-            border: '2px solid var(--bg-base)',
-            animation: pulse ? 'pulseDot 0.5s ease-in-out 3' : 'none',
-          }}>
-            {unread}
-          </span>
-        )}
-
-        {/* Analyzing indicator dot */}
-        {!open && isAnalyzing && (
-          <span style={{
-            position: 'absolute',
-            bottom: 2, right: 2,
-            width: 10, height: 10,
-            borderRadius: '50%',
-            background: '#fbbf24',
-            border: '2px solid var(--bg-base)',
-            animation: 'pulseDot 1s ease-in-out infinite',
-          }} />
-        )}
-      </button>
-
-      {/* Keyframe for the FAB pulse ring */}
-      <style>{`
-        @keyframes fabPulse {
-          0%,100% { box-shadow: 0 8px 28px rgba(6,182,212,0.42), 0 2px 8px rgba(0,0,0,0.35), 0 0 0 0 rgba(6,182,212,0.42); }
-          50%      { box-shadow: 0 8px 28px rgba(6,182,212,0.42), 0 2px 8px rgba(0,0,0,0.35), 0 0 0 10px rgba(6,182,212,0); }
-        }
-      `}</style>
+          {isAnalyzing && <span className="chat-fab-analyzing-dot" aria-label="AI is analyzing" />}
+        </button>
+      )}
     </>
   );
 }

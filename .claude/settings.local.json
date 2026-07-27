@@ -68,7 +68,8 @@
       "Bash(node scripts/validate_palette.js \"#2a78d6,#0e9bb0,#4a3aa7\" --mode light --surface \"#edf4f8\")",
       "Bash(node scripts/validate_palette.js \"#3987e5,#1298ad,#9085e9\" --mode dark --surface \"#17202b\")",
       "Bash(node scripts/validate_palette.js \"#2a78d6,#0b7f91,#4a3aa7\" --mode light --surface \"#edf4f8\")",
-      "Bash(node scripts/validate_palette.js \"#2a78d6,#0e93a8,#4a3aa7\" --mode light --surface \"#edf4f8\")"
+      "Bash(node scripts/validate_palette.js \"#2a78d6,#0e93a8,#4a3aa7\" --mode light --surface \"#edf4f8\")",
+      "Bash(git *)"
     ]
   }
 }

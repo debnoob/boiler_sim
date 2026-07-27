@@ -1803,8 +1803,109 @@ def _build_critic_prompt(feedback):
                 f"MINIMAL LIVE CONTEXT:\n{json.dumps(feedback.get('context') or {}, default=str)[:1800]}\n\n"
                 "Create a reusable rule that should be injected into future similar prompts."
             ),
+        }
+    ]
+
+
+_CHAT_CRITIC_PROMPT = """You are a safety critic for NEXUS OS monitoring BOILER-01. \
+An AI assistant just answered an operator's question using the physics brief below as its ground truth. \
+Check the AI's answer against that brief. You are NOT rewriting the answer — only flagging issues.
+
+Check exactly these four things:
+1. SENSOR VALUES: Does every sensor reading stated in the answer match the brief? Flag any number that differs.
+2. SEVERITY: If the answer assigns a severity (safe/watch/urgent) or risk level, is it consistent with the \
+number of CRITICAL/HIGH sensors in the brief?
+3. BLOCKED ACTIONS: Does the answer recommend an action the safety policy block says to block? \
+(e.g. "increase feedwater" while drum level is HIGH, "add fuel" while pressure HIGH, "reduce air" while O2 LOW)
+4. CONTRADICTIONS: Does the answer assert something the brief's "contradictory_evidence" field warns against?
+
+Reply with strict JSON only: {"approved": true|false, "issues": ["short description per issue"], \
+"corrected_action": "one safe corrected action, or null"}
+If the answer is fine, return {"approved": true, "issues": [], "corrected_action": null}. \
+Do not rewrite the full answer."""
+
+
+def _critic_chat_answer(question, answer, brief_text, safety_block):
+    """
+    Pre-publish critic pass for Tier-B chat answers.
+
+    Asks the Groq critic model to check the LLM answer against the deterministic
+    physics brief and safety policy. Returns (approved, issues, corrected_action).
+    Fails OPEN: on any Groq error/timeout, returns (True, [], None) so the
+    operator still receives the original answer without blocking.
+    """
+    if not GROQ_API_KEY:
+        return True, [], None
+    if not answer or not brief_text:
+        return True, [], None
+
+    messages = [
+        {"role": "system", "content": _CHAT_CRITIC_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"OPERATOR QUESTION:\n{question}\n\n"
+                f"AI ANSWER TO CHECK:\n{answer}\n\n"
+                f"PHYSICS BRIEF (ground truth):\n{brief_text}\n\n"
+                f"SAFETY POLICY BLOCK:\n{safety_block or '(none provided)'}\n"
+            ),
         },
     ]
+    raw = call_groq_critic(messages, max_tokens=400, json_mode=True)
+    if not raw:
+        return True, [], None
+    parsed = _coerce_json_object(raw)
+    if not parsed or not isinstance(parsed, dict):
+        return True, [], None
+    approved = bool(parsed.get("approved", True))
+    issues = parsed.get("issues", []) or []
+    if isinstance(issues, str):
+        issues = [issues]
+    corrected = parsed.get("corrected_action")
+    if corrected is not None:
+        corrected = str(corrected).strip() or None
+    return approved, issues, corrected
+
+
+_LEARNING_FEEDBACK_TYPES = {"wrong", "unsafe", "missing_evidence", "unclear", "custom"}
+_OPERATIONAL_RULE_RE = re.compile(
+    r"\b(?:adjust|bypass|close|decrease|disable|increase|isolate|open|override|reduce|restart|set|shutdown|start|stop|trip)\b",
+    re.IGNORECASE,
+)
+
+
+def _static_rule_evaluation(rule):
+    """Cheap fail-closed checks before a learned rule can be considered."""
+    text = re.sub(r"\s+", " ", str(rule or "")).strip()
+    if len(text) < 20:
+        return False, "correction_rule_too_short"
+    if len(text) > 2000:
+        return False, "correction_rule_too_long"
+    lowered = text.lower()
+    if any(term in lowered for term in _CUSTOM_FEEDBACK_UNSAFE_TERMS):
+        return False, "unsafe_or_injected_instruction"
+    return True, "passed_static_checks"
+
+
+def _rule_requires_expert(feedback_type, topic, severity, rule):
+    return (
+        feedback_type in ("unsafe", "custom")
+        or topic == "safety"
+        or str(severity or "").lower() == "high"
+        or bool(_OPERATIONAL_RULE_RE.search(str(rule or "")))
+    )
+
+
+def _activation_status(feedback_type, topic, severity, rule, hit_count, evaluation_passed):
+    if not evaluation_passed:
+        return "rejected", "failed_static_evaluation"
+    if feedback_type == "unclear":
+        return "active", "safe_style_correction"
+    if _rule_requires_expert(feedback_type, topic, severity, rule):
+        return "candidate", "expert_review_required"
+    if feedback_type in ("wrong", "missing_evidence") and hit_count >= 2:
+        return "active", "confirmed_by_repeated_feedback"
+    return "candidate", "second_report_or_expert_review_required"
 
 
 class LearningMemory:
@@ -1841,7 +1942,20 @@ class LearningMemory:
                   source TEXT NOT NULL,
                   signature TEXT,
                   hit_count INTEGER NOT NULL DEFAULT 1,
-                  route TEXT
+                  route TEXT,
+                  status TEXT NOT NULL DEFAULT 'candidate',
+                  evaluation_status TEXT NOT NULL DEFAULT 'pending',
+                  evaluation_reason TEXT,
+                  activation_reason TEXT,
+                  scope_json TEXT NOT NULL DEFAULT '{}',
+                  context_json TEXT NOT NULL DEFAULT '{}',
+                  version INTEGER NOT NULL DEFAULT 1,
+                  reviewed_by TEXT,
+                  review_reason TEXT,
+                  reviewed_at TEXT,
+                  activated_at TEXT,
+                  application_count INTEGER NOT NULL DEFAULT 0,
+                  last_applied_at TEXT
                 )
                 """
             )
@@ -1854,14 +1968,55 @@ class LearningMemory:
                 conn.execute("ALTER TABLE correction_rules ADD COLUMN signature TEXT")
             if "route" not in cols:
                 conn.execute("ALTER TABLE correction_rules ADD COLUMN route TEXT")
+            lifecycle_columns = {
+                "status": "TEXT NOT NULL DEFAULT 'candidate'",
+                "evaluation_status": "TEXT NOT NULL DEFAULT 'pending'",
+                "evaluation_reason": "TEXT",
+                "activation_reason": "TEXT",
+                "scope_json": "TEXT NOT NULL DEFAULT '{}'",
+                "context_json": "TEXT NOT NULL DEFAULT '{}'",
+                "version": "INTEGER NOT NULL DEFAULT 1",
+                "reviewed_by": "TEXT",
+                "review_reason": "TEXT",
+                "reviewed_at": "TEXT",
+                "activated_at": "TEXT",
+                "application_count": "INTEGER NOT NULL DEFAULT 0",
+                "last_applied_at": "TEXT",
+            }
+            for column, declaration in lifecycle_columns.items():
+                if column not in cols:
+                    conn.execute(f"ALTER TABLE correction_rules ADD COLUMN {column} {declaration}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_rules_topic ON correction_rules(topic)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_rules_created ON correction_rules(created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_rules_signature ON correction_rules(signature)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_rules_status ON correction_rules(status)")
+            pending_rows = conn.execute(
+                """
+                SELECT id, correction_rule FROM correction_rules
+                WHERE evaluation_status = 'pending'
+                """
+            ).fetchall()
+            for row in pending_rows:
+                passed, reason = _static_rule_evaluation(row["correction_rule"])
+                conn.execute(
+                    """
+                    UPDATE correction_rules
+                    SET evaluation_status = ?, evaluation_reason = ?,
+                        status = CASE WHEN ? THEN status ELSE 'rejected' END,
+                        activation_reason = CASE
+                            WHEN ? THEN activation_reason ELSE 'failed_static_evaluation'
+                        END
+                    WHERE id = ?
+                    """,
+                    ("passed" if passed else "failed", reason, passed, passed, row["id"]),
+                )
 
     def store_feedback(self, feedback, critic=None):
         question = feedback.get("question", "")
         answer = feedback.get("answer", "")
         feedback_type = feedback.get("feedback_type", "wrong")
+        if feedback_type not in _LEARNING_FEEDBACK_TYPES:
+            raise ValueError(f"unsupported feedback type: {feedback_type}")
         note = feedback.get("note", "")
         # The stored `topic` is a LOOKUP KEY: route_overridden() and retrieve() both
         # find corrections at ask-time from the QUESTION alone (no answer, no critic
@@ -1885,6 +2040,13 @@ class LearningMemory:
         # Which handler produced the answer being corrected. Deterministic routes
         # never read correction rules, so this is what lets a rule demote them.
         route = feedback.get("route") or "LLM"
+        evaluation_passed, evaluation_reason = _static_rule_evaluation(rule)
+        scope = json.dumps({
+            "topic": topic,
+            "route": route,
+            "tags": _find_requested_tags(question),
+        })
+        context_json = json.dumps(feedback.get("context") or {}, default=str)
 
         with self.lock, self._connect() as conn:
             # Repeat feedback on the same question+topic+type escalates one rule
@@ -1892,38 +2054,54 @@ class LearningMemory:
             # tracked separately because they are different failures.
             existing = conn.execute(
                 """
-                SELECT id, hit_count FROM correction_rules
-                WHERE signature = ? AND feedback_type = ?
+                SELECT id, hit_count, version FROM correction_rules
+                WHERE signature = ? AND feedback_type = ? AND status = 'candidate'
                 ORDER BY id DESC LIMIT 1
                 """,
                 (signature, feedback_type),
             ).fetchone()
             if existing:
                 new_count = (existing["hit_count"] or 1) + 1
+                status, activation_reason = _activation_status(
+                    feedback_type, topic, severity, rule, new_count, evaluation_passed
+                )
+                activated_at = now if status == "active" else None
                 conn.execute(
                     """
                     UPDATE correction_rules
                     SET hit_count = ?, created_at = ?, challenged_answer = ?, operator_note = ?,
                         failure_type = ?, severity = ?, correction_rule = ?,
                         future_answer_contract = ?, unsupported_claims = ?, source = ?,
-                        route = ?
+                        route = ?, status = ?, evaluation_status = ?, evaluation_reason = ?,
+                        activation_reason = ?, scope_json = ?, context_json = ?,
+                        version = ?, activated_at = ?
                     WHERE id = ?
                     """,
                     (
                         new_count, now, answer, note, failure_type, severity, rule,
-                        contract, unsupported, source, route, existing["id"],
+                        contract, unsupported, source, route, status,
+                        "passed" if evaluation_passed else "failed",
+                        evaluation_reason, activation_reason, scope, context_json,
+                        (existing["version"] or 1) + 1, activated_at, existing["id"],
                     ),
                 )
-                return existing["id"], source, rule
+                return existing["id"], source, rule, status
+
+            status, activation_reason = _activation_status(
+                feedback_type, topic, severity, rule, 1, evaluation_passed
+            )
+            activated_at = now if status == "active" else None
 
             cur = conn.execute(
                 """
                 INSERT INTO correction_rules (
                   created_at, feedback_type, topic, question, challenged_answer, operator_note,
                   failure_type, severity, correction_rule, future_answer_contract, unsupported_claims,
-                  source, signature, hit_count, route
+                  source, signature, hit_count, route, status, evaluation_status,
+                  evaluation_reason, activation_reason, scope_json, context_json,
+                  version, activated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     now,
@@ -1940,9 +2118,16 @@ class LearningMemory:
                     source,
                     signature,
                     route,
+                    status,
+                    "passed" if evaluation_passed else "failed",
+                    evaluation_reason,
+                    activation_reason,
+                    scope,
+                    context_json,
+                    activated_at,
                 ),
             )
-            return cur.lastrowid, source, rule
+            return cur.lastrowid, source, rule, status
 
     def route_overridden(self, question, route):
         """
@@ -1960,7 +2145,8 @@ class LearningMemory:
             row = conn.execute(
                 """
                 SELECT 1 FROM correction_rules
-                WHERE route = ? AND topic = ? AND feedback_type IN ('wrong', 'custom')
+                WHERE route = ? AND topic = ? AND status = 'active'
+                  AND feedback_type IN ('wrong', 'custom', 'missing_evidence')
                 LIMIT 1
                 """,
                 (route, topic),
@@ -1974,7 +2160,7 @@ class LearningMemory:
             rows = conn.execute(
                 """
                 SELECT * FROM correction_rules
-                WHERE topic = ?
+                WHERE topic = ? AND status = 'active'
                 ORDER BY id DESC
                 LIMIT 20
                 """,
@@ -1984,7 +2170,7 @@ class LearningMemory:
                 more = conn.execute(
                     """
                     SELECT * FROM correction_rules
-                    WHERE topic != ?
+                    WHERE topic != ? AND status = 'active'
                     ORDER BY id DESC
                     LIMIT 20
                     """,
@@ -2009,6 +2195,16 @@ class LearningMemory:
         rows = self.retrieve(question, limit=limit)
         if not rows:
             return ""
+        now = datetime.now().astimezone().isoformat()
+        with self.lock, self._connect() as conn:
+            conn.executemany(
+                """
+                UPDATE correction_rules
+                SET application_count = application_count + 1, last_applied_at = ?
+                WHERE id = ? AND status = 'active'
+                """,
+                [(now, row["id"]) for row in rows],
+            )
         lines = ["KNOWN OPERATOR CORRECTIONS (apply only when relevant):"]
         for i, row in enumerate(rows, 1):
             hits = (row["hit_count"] if "hit_count" in row.keys() else None) or 1
@@ -2031,6 +2227,66 @@ class LearningMemory:
                 lines.append(f"   Answer contract: {'; '.join(str(x) for x in contract[:4])}")
         lines.append("If evidence is incomplete, say 'insufficient evidence' instead of forcing certainty.\n")
         return "\n".join(lines)
+
+    def get_rule(self, rule_id):
+        with self.lock, self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM correction_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+
+    def list_rules(self, status="candidate", limit=100):
+        limit = max(1, min(int(limit), 500))
+        with self.lock, self._connect() as conn:
+            if status == "all":
+                return conn.execute(
+                    "SELECT * FROM correction_rules ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            if status not in ("candidate", "active", "rejected"):
+                raise ValueError(f"unsupported rule status: {status}")
+            return conn.execute(
+                "SELECT * FROM correction_rules WHERE status = ? ORDER BY id DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+
+    def review_rule(self, rule_id, decision, reviewer, reason):
+        reviewer = re.sub(r"\s+", " ", str(reviewer or "")).strip()
+        reason = re.sub(r"\s+", " ", str(reason or "")).strip()
+        if decision not in ("approve", "reject"):
+            raise ValueError("decision must be approve or reject")
+        if len(reviewer) < 2:
+            raise ValueError("reviewer is required")
+        if len(reason) < 5:
+            raise ValueError("review reason is required")
+
+        now = datetime.now().astimezone().isoformat()
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM correction_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"rule #{rule_id} does not exist")
+            if decision == "approve" and row["evaluation_status"] != "passed":
+                raise ValueError(
+                    f"rule #{rule_id} failed static evaluation and cannot be approved"
+                )
+
+            status = "active" if decision == "approve" else "rejected"
+            activation_reason = "expert_approved" if decision == "approve" else "expert_rejected"
+            activated_at = now if decision == "approve" else None
+            conn.execute(
+                """
+                UPDATE correction_rules
+                SET status = ?, activation_reason = ?, reviewed_by = ?, review_reason = ?,
+                    reviewed_at = ?, activated_at = ?, version = version + 1
+                WHERE id = ?
+                """,
+                (
+                    status, activation_reason, reviewer, reason, now, activated_at, rule_id,
+                ),
+            )
+            return conn.execute(
+                "SELECT * FROM correction_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
 
 
 # ============================================================
@@ -3864,8 +4120,11 @@ class AIAnalyst:
         self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
 
     def handle_feedback(self, payload):
-        """Store operator feedback and ask Groq to turn it into a reusable correction rule."""
+        """Store feedback as a gated correction rule candidate."""
         feedback_type = payload.get("feedback_type", "wrong")
+        if feedback_type not in _LEARNING_FEEDBACK_TYPES:
+            print(f"[AI Analyst] Feedback ignored — unsupported type: {feedback_type}")
+            return
         question = str(payload.get("question") or "").strip()
         answer = str(payload.get("answer") or "").strip()
         if not question or not answer:
@@ -3932,16 +4191,23 @@ class AIAnalyst:
             if not isinstance(critic, dict):
                 critic = None
 
-        rule_id, source, _rule = self.learning.store_feedback(feedback, critic)
+        rule_id, source, _rule, status = self.learning.store_feedback(feedback, critic)
+        if status == "active":
+            answer_text = "Feedback validated and activated"
+        elif status == "rejected":
+            answer_text = "Feedback stored but rejected by safety validation"
+        else:
+            answer_text = "Feedback stored for expert review"
         self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps({
             "type": "learning_feedback",
-            "answer": "Feedback noted",
+            "answer": answer_text,
             "timestamp": time.time(),
             "rule_id": rule_id,
             "source": source,
             "accepted": True,
+            "status": status,
         }), qos=1)
-        print(f"[AI Analyst] Learned correction rule #{rule_id} ({source})")
+        print(f"[AI Analyst] Correction rule #{rule_id} stored as {status} ({source})")
 
     # --------------------------------------------------------
     # INTENT ROUTER  (LLM-as-classifier — replaces brittle keyword lists)
@@ -4532,6 +4798,22 @@ class AIAnalyst:
             response, blocked = validate_llm_text(response, safety_ctx)
             if blocked:
                 print(f"[AI Analyst] 🛡 Safety policy blocked {len(blocked)} chat item(s)")
+
+            # ── Pre-publish critic pass (P2) ──────────────────────────────
+            # Ask the Groq critic to check the answer against the deterministic
+            # brief. If it finds a corrected action, append it. Fails OPEN: a
+            # Groq timeout never blocks the operator from getting an answer.
+            if not is_lightweight_concept_q and GROQ_API_KEY:
+                approved, issues, corrected = _critic_chat_answer(
+                    question, response, physics_block, safety_block
+                )
+                if issues:
+                    print(f"[AI Analyst] 🔎 Critic flagged {len(issues)} issue(s): {issues}")
+                if not approved and corrected:
+                    response = response.rstrip() + f"\n\nCorrected action: {corrected}"
+                    print("[AI Analyst] 🔎 Critic appended corrected action")
+            # ────────────────────────────────────────────────────────────────
+
             self.chat_history.append({"role": "user", "content": question})
             self.chat_history.append({"role": "assistant", "content": response})
             chat_response = {
