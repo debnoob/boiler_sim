@@ -3505,6 +3505,21 @@ def build_consumption_answer(question):
     return "\n".join(lines)
 
 
+def _disable_nagle_on_socket_open(client, userdata, sock):
+    """paho's on_socket_open callback for the WSS transport.
+
+    With transport="websockets", `sock` here is paho's WebsocketWrapper, not a
+    raw socket — it has no setsockopt of its own. The real socket (TLS-wrapped
+    when connecting to Render over 443) lives at sock._socket. Falls back to
+    treating sock as the raw socket for a plain (non-WSS) connection.
+    """
+    raw = getattr(sock, "_socket", sock)
+    try:
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 # ============================================================
 # AI ANALYST SERVICE
 # ============================================================
@@ -3531,9 +3546,11 @@ class AIAnalyst:
             # are tens of bytes) tens-to-hundreds of ms — noticeable for a chat
             # question needing several exchanges. Local-broker connections don't
             # need this: negligible latency either way on localhost.
-            self.mqtt_client.on_socket_open = lambda client, userdata, sock: (
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            )
+            #
+            # With transport="websockets", on_socket_open hands us paho's
+            # WebsocketWrapper, not a raw socket — it has no setsockopt of its
+            # own, the real (possibly TLS-wrapped) socket lives at sock._socket.
+            self.mqtt_client.on_socket_open = _disable_nagle_on_socket_open
         else:
             self.mqtt_client = mqtt.Client(client_id=client_id)
         self.last_diagnosis_time = 0
