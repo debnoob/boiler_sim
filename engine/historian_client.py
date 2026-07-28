@@ -1,9 +1,11 @@
 """
-NEXUS OS - Local historian query layer.
+NEXUS OS - Historian query layer (InfluxDB Cloud Serverless).
 
-SQLite is the default local historian so the demo works without Docker. The
-public functions return compact summaries for the LLM instead of raw long-range
-telemetry dumps.
+Telemetry and events are stored in InfluxDB Cloud Serverless (SQL over the IOx
+engine) — see INFLUX_HOST/INFLUX_TOKEN/INFLUX_DATABASE in .env.example. The
+public functions return compact summaries for the LLM instead of raw
+long-range telemetry dumps, same contract as before the storage backend moved
+off local SQLite.
 """
 
 from __future__ import annotations
@@ -12,18 +14,20 @@ import json
 import math
 import os
 import re
-import sqlite3
 import statistics
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
+from influxdb_client_3 import InfluxDBClient3, Point
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DB_PATH = str(PROJECT_ROOT / "historian" / "nexus_historian.db")
-HISTORIAN_DB_PATH = os.environ.get("HISTORIAN_DB_PATH", DEFAULT_DB_PATH)
-RETENTION_DAYS = int(os.environ.get("HISTORIAN_RETENTION_DAYS", "92"))
+
+INFLUX_HOST = os.environ.get("INFLUX_HOST", "")
+INFLUX_TOKEN = os.environ.get("INFLUX_TOKEN", "")
+INFLUX_DATABASE = os.environ.get("INFLUX_DATABASE", "nexus_historian")
+# Retention is enforced by the InfluxDB Cloud database's own retention period
+# (set once when the database is created), not by application code. This is
+# kept only for the startup banner in historian_service.py.
+RETENTION_DAYS = int(os.environ.get("HISTORIAN_RETENTION_DAYS", "30"))
 
 # Storing the full heartbeat payload as JSON on every row is ~55% of each row's
 # bytes and is never read back (queries use the typed columns; only
@@ -217,165 +221,57 @@ def now_local(now: datetime | None = None) -> datetime:
 
 
 def default_db_path() -> str:
-    return HISTORIAN_DB_PATH
+    """Historically a SQLite file path; now the InfluxDB database name. Kept as
+    the "db_path" concept everywhere else in this module and in callers
+    (historian_service.py, ai_analyst.py) so none of them need to change."""
+    return INFLUX_DATABASE
 
 
-def _ensure_parent(path: str) -> None:
-    parent = Path(path).expanduser().resolve().parent
-    parent.mkdir(parents=True, exist_ok=True)
+_client: InfluxDBClient3 | None = None
 
 
-@contextmanager
-def connect(db_path: str | None = None):
-    path = db_path or default_db_path()
-    _ensure_parent(path)
-    conn = sqlite3.connect(path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def check_integrity(db_path: str | None = None) -> tuple[bool, str]:
-    """Run SQLite's own integrity check before trusting an existing database file.
-
-    A malformed SQLite file does not fail loudly on open — basic statements like
-    CREATE TABLE IF NOT EXISTS raise sqlite3.DatabaseError immediately, but only
-    once something tries to touch the file, and callers were only catching that
-    around read queries (see the historian-question fallback below). A corrupt
-    file could sit there for days before anyone noticed a symptom. This is a
-    plain connection with no WAL pragma, on purpose: a file too damaged to accept
-    PRAGMA journal_mode=WAL should still fail this check, not fail later.
-    """
-    path = db_path or default_db_path()
-    if not Path(path).expanduser().exists():
-        return True, "no existing database file"
-    try:
-        conn = sqlite3.connect(path, timeout=30)
-        try:
-            row = conn.execute("PRAGMA integrity_check(1)").fetchone()
-            detail = row[0] if row else "no result from integrity_check"
-            return detail == "ok", detail
-        finally:
-            conn.close()
-    except sqlite3.DatabaseError as exc:
-        return False, str(exc)
-
-
-def quarantine_corrupt_db(db_path: str | None = None) -> str:
-    """Move a corrupt database (and its WAL/SHM sidecars) aside so a fresh one
-    can be created without deleting the evidence.
-
-    The sidecars move with the main file on purpose: an earlier corruption in
-    this project left a `-wal`/`-shm` pair with no main `.db` file next to it,
-    because only the main file had been moved. Recovery from a quarantined file
-    is still possible with `sqlite3 <file> ".recover"`.
-    """
-    path = Path((db_path or default_db_path())).expanduser()
-    stamp = None
-    try:
-        stamp = int(path.stat().st_mtime)
-    except OSError:
-        pass
-    suffix = f".corrupt.{stamp}" if stamp is not None else ".corrupt"
-    quarantined = str(path) + suffix
-    for sidecar_suffix in ("", "-wal", "-shm"):
-        src = Path(str(path) + sidecar_suffix)
-        if src.exists():
-            src.rename(quarantined + sidecar_suffix)
-    return quarantined
+def _get_client(db_path: str | None = None) -> InfluxDBClient3:
+    if not INFLUX_HOST or not INFLUX_TOKEN:
+        raise RuntimeError(
+            "INFLUX_HOST and INFLUX_TOKEN must be set (see .env.example) — "
+            "the historian stores telemetry in InfluxDB Cloud, not a local file."
+        )
+    global _client
+    if _client is None:
+        _client = InfluxDBClient3(host=INFLUX_HOST, token=INFLUX_TOKEN)
+    return _client
 
 
 def init_db(db_path: str | None = None) -> None:
-    tag_columns = ",\n            ".join(f"{tag} REAL" for tag in NUMERIC_TAGS)
-    rollup_columns = ",\n                ".join(
-        f"{tag}_sum REAL NOT NULL DEFAULT 0,\n"
-        f"                {tag}_min REAL,\n"
-        f"                {tag}_max REAL"
-        for tag in NUMERIC_TAGS
-    )
-    with connect(db_path) as conn:
-        conn.executescript(
-            f"""
-            CREATE TABLE IF NOT EXISTS telemetry_raw (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                unit TEXT NOT NULL DEFAULT 'BOILER-01',
-                mode TEXT,
-                tick INTEGER,
-                degradation_factor REAL,
-                {tag_columns},
-                control_json TEXT,
-                payload_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_telemetry_raw_ts
-                ON telemetry_raw(ts);
-            CREATE INDEX IF NOT EXISTS idx_telemetry_raw_unit_ts
-                ON telemetry_raw(unit, ts);
-            CREATE INDEX IF NOT EXISTS idx_telemetry_raw_mode_ts
-                ON telemetry_raw(mode, ts);
-
-            CREATE TABLE IF NOT EXISTS telemetry_rollup (
-                bucket_start TEXT NOT NULL,
-                bucket_seconds INTEGER NOT NULL,
-                unit TEXT NOT NULL DEFAULT 'BOILER-01',
-                count INTEGER NOT NULL DEFAULT 0,
-                {rollup_columns},
-                PRIMARY KEY (bucket_start, bucket_seconds, unit)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_telemetry_rollup_bucket
-                ON telemetry_rollup(bucket_seconds, bucket_start);
-
-            CREATE TABLE IF NOT EXISTS historian_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                severity TEXT,
-                tag TEXT,
-                score REAL,
-                message TEXT,
-                payload_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_historian_events_ts
-                ON historian_events(ts);
-            CREATE INDEX IF NOT EXISTS idx_historian_events_type_ts
-                ON historian_events(event_type, ts);
-            CREATE INDEX IF NOT EXISTS idx_historian_events_severity_ts
-                ON historian_events(severity, ts);
-            """
-        )
-        # Add newly introduced telemetry fields to existing historian databases.
-        raw_columns = {row[1] for row in conn.execute("PRAGMA table_info(telemetry_raw)")}
-        for tag in NUMERIC_TAGS:
-            if tag not in raw_columns:
-                conn.execute(f"ALTER TABLE telemetry_raw ADD COLUMN {tag} REAL")
-
-        rollup_columns_existing = {row[1] for row in conn.execute("PRAGMA table_info(telemetry_rollup)")}
-        for tag in NUMERIC_TAGS:
-            for suffix, declaration in (
-                ("sum", "REAL NOT NULL DEFAULT 0"),
-                ("min", "REAL"),
-                ("max", "REAL"),
-            ):
-                column = f"{tag}_{suffix}"
-                if column not in rollup_columns_existing:
-                    conn.execute(f"ALTER TABLE telemetry_rollup ADD COLUMN {column} {declaration}")
+    """InfluxDB v3 is schema-on-write — there is no CREATE TABLE step. This
+    just fails fast when INFLUX_HOST/INFLUX_TOKEN are missing, preserving the
+    historian's old promise to not run silently against a broken store."""
+    _get_client(db_path)
 
 
-def prune_old_data(db_path: str | None = None, retention_days: int = RETENTION_DAYS) -> None:
-    cutoff = iso(utc_now() - timedelta(days=retention_days))
-    with connect(db_path) as conn:
-        conn.execute("DELETE FROM telemetry_raw WHERE ts < ?", (cutoff,))
-        conn.execute("DELETE FROM telemetry_rollup WHERE bucket_start < ?", (cutoff,))
-        conn.execute("DELETE FROM historian_events WHERE ts < ?", (cutoff,))
+def _query_rows(sql: str, db_path: str | None = None) -> list[dict[str, Any]]:
+    client = _get_client(db_path)
+    df = client.query_dataframe(query=sql, database=db_path or INFLUX_DATABASE)
+    if df.empty:
+        return []
+    return df.to_dict(orient="records")
+
+
+def _ts_literal(dt: datetime) -> str:
+    return f"TIMESTAMP '{iso(dt)}'"
+
+
+def _row_time_to_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if hasattr(value, "to_pydatetime"):
+        dt = value.to_pydatetime()
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return parse_timestamp(value)
+
+
+def _row_time_to_epoch(value: Any) -> float:
+    return _row_time_to_dt(value).timestamp()
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -401,21 +297,19 @@ def fetch_telemetry_window(
     and a tag map, ordered oldest-first. Used to recompute shift OEE/uptime for
     the true shift window (survives analyst restarts). start/end are tz-aware.
     """
-    init_db(db_path)
     cols = ", ".join(NUMERIC_TAGS)
+    sql = (
+        f"SELECT time, mode, {cols} FROM telemetry_raw "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "ORDER BY time ASC"
+    )
     rows: list[dict[str, Any]] = []
-    with connect(db_path) as conn:
-        cur = conn.execute(
-            f"SELECT ts, mode, {cols} FROM telemetry_raw "
-            f"WHERE ts >= ? AND ts < ? ORDER BY ts ASC",
-            (iso(start), iso(end)),
-        )
-        for r in cur:
-            rows.append({
-                "ts_epoch": parse_timestamp(r["ts"]).timestamp(),
-                "mode": r["mode"] or "NORMAL",
-                "tags": {tag: r[tag] for tag in NUMERIC_TAGS},
-            })
+    for r in _query_rows(sql, db_path):
+        rows.append({
+            "ts_epoch": _row_time_to_epoch(r["time"]),
+            "mode": r.get("mode") or "NORMAL",
+            "tags": {tag: r.get(tag) for tag in NUMERIC_TAGS},
+        })
     return rows
 
 
@@ -428,19 +322,18 @@ def telemetry_coverage(
     None when the window holds no samples. Used to turn an empty shift-report into
     a helpful "data only exists for HH:MM-HH:MM" answer instead of a dead end.
     """
-    init_db(db_path)
-    with connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts "
-            "FROM telemetry_raw WHERE ts >= ? AND ts < ?",
-            (iso(start), iso(end)),
-        ).fetchone()
-    if not row or not row["n"]:
+    sql = (
+        "SELECT COUNT(*) AS n, MIN(time) AS first_ts, MAX(time) AS last_ts "
+        f"FROM telemetry_raw WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)}"
+    )
+    rows = _query_rows(sql, db_path)
+    if not rows or not rows[0].get("n"):
         return None
+    row = rows[0]
     return {
         "count": row["n"],
-        "first_local": parse_timestamp(row["first_ts"]).astimezone(local_tz()),
-        "last_local": parse_timestamp(row["last_ts"]).astimezone(local_tz()),
+        "first_local": _row_time_to_dt(row["first_ts"]).astimezone(local_tz()),
+        "last_local": _row_time_to_dt(row["last_ts"]).astimezone(local_tz()),
     }
 
 
@@ -456,130 +349,68 @@ def count_events_window(
     anomaly_gap_seconds are collapsed into one episode (mirrors the live
     per-diagnosis counting in ShiftStats).
     """
-    init_db(db_path)
     alerts = {"CRITICAL": 0, "HIGH": 0, "WARNING": 0, "LOW": 0}
     anomaly_episodes = 0
-    with connect(db_path) as conn:
-        cur = conn.execute(
-            "SELECT severity, COUNT(*) AS n FROM historian_events "
-            "WHERE event_type = 'alert' AND ts >= ? AND ts < ? GROUP BY severity",
-            (iso(start), iso(end)),
-        )
-        for r in cur:
-            sev = (r["severity"] or "").upper()
-            if sev in alerts:
-                alerts[sev] += r["n"]
 
-        cur = conn.execute(
-            "SELECT ts, payload_json FROM historian_events "
-            "WHERE event_type = 'anomaly_score' AND ts >= ? AND ts < ? ORDER BY ts ASC",
-            (iso(start), iso(end)),
-        )
-        last_episode_t = None
-        for r in cur:
-            try:
-                is_anom = bool(json.loads(r["payload_json"]).get("is_anomaly"))
-            except (TypeError, ValueError):
-                is_anom = False
-            if not is_anom:
-                continue
-            t = parse_timestamp(r["ts"]).timestamp()
-            if last_episode_t is None or (t - last_episode_t) > anomaly_gap_seconds:
-                anomaly_episodes += 1
-            last_episode_t = t
+    sql = (
+        "SELECT severity, COUNT(*) AS n FROM historian_events "
+        f"WHERE event_type = 'alert' AND time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "GROUP BY severity"
+    )
+    for r in _query_rows(sql, db_path):
+        sev = (r.get("severity") or "").upper()
+        if sev in alerts:
+            alerts[sev] += r["n"]
+
+    sql = (
+        "SELECT time, payload_json FROM historian_events "
+        f"WHERE event_type = 'anomaly_score' AND time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "ORDER BY time ASC"
+    )
+    last_episode_t = None
+    for r in _query_rows(sql, db_path):
+        try:
+            is_anom = bool(json.loads(r["payload_json"]).get("is_anomaly"))
+        except (TypeError, ValueError):
+            is_anom = False
+        if not is_anom:
+            continue
+        t = _row_time_to_epoch(r["time"])
+        if last_episode_t is None or (t - last_episode_t) > anomaly_gap_seconds:
+            anomaly_episodes += 1
+        last_episode_t = t
     return {"alerts": alerts, "anomaly_episodes": anomaly_episodes}
 
 
 def insert_heartbeat(payload: dict[str, Any], db_path: str | None = None) -> None:
-    init_db(db_path)
     tags = payload.get("tags", {}) if isinstance(payload.get("tags"), dict) else {}
     parsed_ts = parse_timestamp(payload.get("timestamp"))
-    ts = iso(parsed_ts)
-    values = {tag: _float_or_none(tags.get(tag)) for tag in NUMERIC_TAGS}
-    columns = [
-        "ts",
-        "unit",
-        "mode",
-        "tick",
-        "degradation_factor",
-        *NUMERIC_TAGS,
-        "control_json",
-        "payload_json",
-    ]
-    row = {
-        "ts": ts,
-        "unit": str(payload.get("unit") or "BOILER-01"),
-        "mode": payload.get("mode"),
-        "tick": payload.get("tick"),
-        "degradation_factor": _float_or_none(payload.get("degradation_factor")),
-        **values,
-        "control_json": json.dumps(payload.get("control", {}), separators=(",", ":")),
-        # Full raw payload is redundant with the typed columns and never queried
-        # for telemetry_raw; store "{}" unless explicitly retained (see flag above).
-        "payload_json": (
-            json.dumps(payload, separators=(",", ":"), default=str)
-            if STORE_RAW_PAYLOAD
-            else "{}"
-        ),
-    }
-    placeholders = ",".join("?" for _ in columns)
-    with connect(db_path) as conn:
-        conn.execute(
-            f"INSERT INTO telemetry_raw ({','.join(columns)}) VALUES ({placeholders})",
-            [row.get(col) for col in columns],
-        )
-        _upsert_rollup(conn, parsed_ts, row["unit"], values, 60)
-        _upsert_rollup(conn, parsed_ts, row["unit"], values, 3600)
+    unit = str(payload.get("unit") or "BOILER-01")
+    mode = str(payload.get("mode") or "NORMAL")
 
+    point = Point("telemetry_raw").tag("unit", unit).tag("mode", mode).time(parsed_ts)
 
-def _bucket_start(dt: datetime, bucket_seconds: int) -> str:
-    epoch = int(dt.timestamp())
-    bucket_epoch = (epoch // bucket_seconds) * bucket_seconds
-    return iso(datetime.fromtimestamp(bucket_epoch, tz=timezone.utc))
-
-
-def _upsert_rollup(
-    conn: sqlite3.Connection,
-    ts: datetime,
-    unit: str,
-    values: dict[str, float | None],
-    bucket_seconds: int,
-) -> None:
-    bucket_start = _bucket_start(ts, bucket_seconds)
-    columns = ["bucket_start", "bucket_seconds", "unit", "count"]
-    row_values: list[Any] = [bucket_start, bucket_seconds, unit, 1]
-    updates = ["count = count + 1"]
-
+    tick = payload.get("tick")
+    if tick is not None:
+        point = point.field("tick", int(tick))
+    degradation_factor = _float_or_none(payload.get("degradation_factor"))
+    if degradation_factor is not None:
+        point = point.field("degradation_factor", degradation_factor)
     for tag in NUMERIC_TAGS:
-        value = values.get(tag)
-        columns.extend([f"{tag}_sum", f"{tag}_min", f"{tag}_max"])
-        row_values.extend([value if value is not None else 0, value, value])
-        updates.append(f"{tag}_sum = {tag}_sum + excluded.{tag}_sum")
-        updates.append(
-            f"{tag}_min = CASE "
-            f"WHEN {tag}_min IS NULL THEN excluded.{tag}_min "
-            f"WHEN excluded.{tag}_min IS NULL THEN {tag}_min "
-            f"WHEN excluded.{tag}_min < {tag}_min THEN excluded.{tag}_min "
-            f"ELSE {tag}_min END"
-        )
-        updates.append(
-            f"{tag}_max = CASE "
-            f"WHEN {tag}_max IS NULL THEN excluded.{tag}_max "
-            f"WHEN excluded.{tag}_max IS NULL THEN {tag}_max "
-            f"WHEN excluded.{tag}_max > {tag}_max THEN excluded.{tag}_max "
-            f"ELSE {tag}_max END"
+        value = _float_or_none(tags.get(tag))
+        if value is not None:
+            point = point.field(tag, value)
+    point = point.field(
+        "control_json", json.dumps(payload.get("control", {}), separators=(",", ":"))
+    )
+    # Full raw payload is redundant with the typed fields and never queried for
+    # telemetry_raw; omitted unless explicitly retained (see flag above).
+    if STORE_RAW_PAYLOAD:
+        point = point.field(
+            "payload_json", json.dumps(payload, separators=(",", ":"), default=str)
         )
 
-    placeholders = ",".join("?" for _ in columns)
-    conn.execute(
-        f"""
-        INSERT INTO telemetry_rollup ({','.join(columns)})
-        VALUES ({placeholders})
-        ON CONFLICT(bucket_start, bucket_seconds, unit) DO UPDATE SET
-            {', '.join(updates)}
-        """,
-        row_values,
-    )
+    _get_client(db_path).write(record=point, database=db_path or INFLUX_DATABASE)
 
 
 def insert_event(
@@ -588,38 +419,38 @@ def insert_event(
     db_path: str | None = None,
     topic: str | None = None,
 ) -> None:
-    init_db(db_path)
-    ts = iso(parse_timestamp(payload.get("timestamp")))
+    parsed_ts = parse_timestamp(payload.get("timestamp"))
     event_payload = dict(payload)
     if topic:
         event_payload["_topic"] = topic
 
     severity = payload.get("severity")
     tag = payload.get("tag")
-    score = payload.get("score")
+    score = _float_or_none(payload.get("score"))
     message = (
         payload.get("message")
         or payload.get("probable_cause")
         or payload.get("headline")
         or payload.get("answer")
     )
-    with connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO historian_events
-                (ts, event_type, severity, tag, score, message, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ts,
-                event_type,
-                severity,
-                tag,
-                _float_or_none(score),
-                message,
-                json.dumps(event_payload, separators=(",", ":"), default=str),
-            ),
-        )
+
+    point = (
+        Point("historian_events")
+        .tag("event_type", event_type)
+        .tag("severity", str(severity) if severity else "")
+        .time(parsed_ts)
+    )
+    if tag:
+        point = point.field("tag", str(tag))
+    if score is not None:
+        point = point.field("score", score)
+    if message:
+        point = point.field("message", str(message))
+    point = point.field(
+        "payload_json", json.dumps(event_payload, separators=(",", ":"), default=str)
+    )
+
+    _get_client(db_path).write(record=point, database=db_path or INFLUX_DATABASE)
 
 
 # ── Clock-time / explicit-range parsing (operator-local time) ───────────────
@@ -1174,10 +1005,6 @@ def _bucket_for_range(start: datetime, end: datetime) -> int:
     return 6 * 3600
 
 
-def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
-    return dict(row) if row is not None else None
-
-
 def _baseline_comparison(tags: list[str], stats: dict[str, Any]) -> dict[str, Any]:
     comparisons: dict[str, Any] = {}
     for tag in tags:
@@ -1197,48 +1024,27 @@ def _baseline_comparison(tags: list[str], stats: dict[str, Any]) -> dict[str, An
 
 
 def latest(tags: list[str] | None = None, db_path: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
     wanted = tags or NUMERIC_TAGS
-    columns = ["ts", "mode", *[tag for tag in wanted if tag in NUMERIC_TAGS]]
-    with connect(db_path) as conn:
-        row = conn.execute(
-            f"SELECT {','.join(columns)} FROM telemetry_raw ORDER BY ts DESC LIMIT 1"
-        ).fetchone()
-    return {"available": row is not None, "row": _row_to_dict(row)}
+    columns = ["time", "mode", *[tag for tag in wanted if tag in NUMERIC_TAGS]]
+    sql = f"SELECT {','.join(columns)} FROM telemetry_raw ORDER BY time DESC LIMIT 1"
+    rows = _query_rows(sql, db_path)
+    if not rows:
+        return {"available": False, "row": None}
+    row = dict(rows[0])
+    row["ts"] = iso(_row_time_to_dt(row.pop("time")))
+    return {"available": True, "row": row}
 
 
 def window_stats(tags: list[str], start: datetime, end: datetime, db_path: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
+    """
+    Aggregate stats for [start, end). Always queries telemetry_raw directly —
+    InfluxDB's columnar engine scans a day (or the full 30-day retention
+    window) of 1Hz samples fast enough that a hand-rolled rollup table (the
+    old SQLite-era optimization) is no longer needed.
+    """
     safe_tags = [tag for tag in tags if tag in NUMERIC_TAGS]
     if not safe_tags:
         safe_tags = ["efficiency", "steam_pressure", "drum_level"]
-    bucket_seconds = _bucket_for_range(start, end)
-    if bucket_seconds >= 3600:
-        select_parts = ["SUM(count) AS samples"]
-        for tag in safe_tags:
-            select_parts.extend([
-                f"SUM({tag}_sum) / NULLIF(SUM(count), 0) AS {tag}_avg",
-                f"MIN({tag}_min) AS {tag}_min",
-                f"MAX({tag}_max) AS {tag}_max",
-            ])
-        with connect(db_path) as conn:
-            row = conn.execute(
-                f"""
-                SELECT {', '.join(select_parts)}
-                FROM telemetry_rollup
-                WHERE bucket_seconds = 3600 AND bucket_start >= ? AND bucket_start < ?
-                """,
-                (iso(start), iso(end)),
-            ).fetchone()
-        summary = dict(row) if row else {"samples": 0}
-        return {
-            "start": iso(start),
-            "end": iso(end),
-            "source": "rollup_1h",
-            "tags": safe_tags,
-            "stats": summary,
-            "baseline_comparison": _baseline_comparison(safe_tags, summary),
-        }
 
     select_parts = ["COUNT(*) AS samples"]
     for tag in safe_tags:
@@ -1247,16 +1053,12 @@ def window_stats(tags: list[str], start: datetime, end: datetime, db_path: str |
             f"MIN({tag}) AS {tag}_min",
             f"MAX({tag}) AS {tag}_max",
         ])
-    with connect(db_path) as conn:
-        row = conn.execute(
-            f"""
-            SELECT {', '.join(select_parts)}
-            FROM telemetry_raw
-            WHERE ts >= ? AND ts < ?
-            """,
-            (iso(start), iso(end)),
-        ).fetchone()
-    summary = dict(row) if row else {"samples": 0}
+    sql = (
+        f"SELECT {', '.join(select_parts)} FROM telemetry_raw "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)}"
+    )
+    rows = _query_rows(sql, db_path)
+    summary = rows[0] if rows else {"samples": 0}
     return {
         "start": iso(start),
         "end": iso(end),
@@ -1268,55 +1070,23 @@ def window_stats(tags: list[str], start: datetime, end: datetime, db_path: str |
 
 
 def trend(tags: list[str], start: datetime, end: datetime, db_path: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
     safe_tags = [tag for tag in tags if tag in NUMERIC_TAGS][:8]
     bucket_seconds = _bucket_for_range(start, end)
-    if bucket_seconds in (60, 3600) and (end - start).total_seconds() > 3600:
-        select_parts = ["bucket_start AS ts", "SUM(count) AS samples"]
-        for tag in safe_tags:
-            select_parts.append(f"SUM({tag}_sum) / NULLIF(SUM(count), 0) AS {tag}_avg")
-        with connect(db_path) as conn:
-            rows = conn.execute(
-                f"""
-                SELECT {', '.join(select_parts)}
-                FROM telemetry_rollup
-                WHERE bucket_seconds = ? AND bucket_start >= ? AND bucket_start < ?
-                GROUP BY bucket_start
-                ORDER BY bucket_start
-                LIMIT 500
-                """,
-                (bucket_seconds, iso(start), iso(end)),
-            ).fetchall()
-        return {
-            "start": iso(start),
-            "end": iso(end),
-            "source": f"rollup_{bucket_seconds}s",
-            "bucket_seconds": bucket_seconds,
-            "tags": safe_tags,
-            "points": [dict(row) for row in rows],
-        }
-
-    bucket_expr = f"(CAST(strftime('%s', ts) AS INTEGER) / {bucket_seconds}) * {bucket_seconds}"
-    select_parts = [f"{bucket_expr} AS bucket_epoch", "COUNT(*) AS samples"]
+    bucket_expr = (
+        f"date_bin(INTERVAL '{bucket_seconds} seconds', time, TIMESTAMP '1970-01-01T00:00:00Z')"
+    )
+    select_parts = [f"{bucket_expr} AS bucket", "COUNT(*) AS samples"]
     for tag in safe_tags:
         select_parts.append(f"AVG({tag}) AS {tag}_avg")
-    with connect(db_path) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT {', '.join(select_parts)}
-            FROM telemetry_raw
-            WHERE ts >= ? AND ts < ?
-            GROUP BY bucket_epoch
-            ORDER BY bucket_epoch
-            LIMIT 500
-            """,
-            (iso(start), iso(end)),
-        ).fetchall()
+    sql = (
+        f"SELECT {', '.join(select_parts)} FROM telemetry_raw "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "GROUP BY bucket ORDER BY bucket LIMIT 500"
+    )
     points = []
-    for row in rows:
+    for row in _query_rows(sql, db_path):
         item = dict(row)
-        bucket_ts = datetime.fromtimestamp(item.pop("bucket_epoch"), tz=timezone.utc)
-        item["ts"] = iso(bucket_ts)
+        item["ts"] = iso(_row_time_to_dt(item.pop("bucket")))
         points.append(item)
     return {
         "start": iso(start),
@@ -1329,57 +1099,52 @@ def trend(tags: list[str], start: datetime, end: datetime, db_path: str | None =
 
 
 def find_extreme(tag: str, start: datetime, end: datetime, mode: str, db_path: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
     safe_tag = tag if tag in NUMERIC_TAGS else "efficiency"
     direction = "ASC" if mode == "min" else "DESC"
-    with connect(db_path) as conn:
-        row = conn.execute(
-            f"""
-            SELECT ts, mode, {safe_tag} AS value
-            FROM telemetry_raw
-            WHERE ts >= ? AND ts < ? AND {safe_tag} IS NOT NULL
-            ORDER BY {safe_tag} {direction}
-            LIMIT 1
-            """,
-            (iso(start), iso(end)),
-        ).fetchone()
+    sql = (
+        f"SELECT time, mode, {safe_tag} AS value FROM telemetry_raw "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} AND {safe_tag} IS NOT NULL "
+        f"ORDER BY {safe_tag} {direction} LIMIT 1"
+    )
+    rows = _query_rows(sql, db_path)
+    point = None
+    if rows:
+        point = dict(rows[0])
+        point["ts"] = iso(_row_time_to_dt(point.pop("time")))
     return {
         "tag": safe_tag,
         "mode": mode,
         "start": iso(start),
         "end": iso(end),
-        "point": _row_to_dict(row),
+        "point": point,
     }
 
 
 def event_timeline(start: datetime, end: datetime, db_path: str | None = None) -> dict[str, Any]:
-    init_db(db_path)
-    with connect(db_path) as conn:
-        counts = conn.execute(
-            """
-            SELECT event_type, COALESCE(severity, '') AS severity, COUNT(*) AS count
-            FROM historian_events
-            WHERE ts >= ? AND ts < ?
-            GROUP BY event_type, severity
-            ORDER BY event_type, severity
-            """,
-            (iso(start), iso(end)),
-        ).fetchall()
-        recent = conn.execute(
-            """
-            SELECT ts, event_type, severity, tag, score, message
-            FROM historian_events
-            WHERE ts >= ? AND ts < ?
-            ORDER BY ts DESC
-            LIMIT 20
-            """,
-            (iso(start), iso(end)),
-        ).fetchall()
+    sql = (
+        "SELECT event_type, COALESCE(severity, '') AS severity, COUNT(*) AS count "
+        "FROM historian_events "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "GROUP BY event_type, severity ORDER BY event_type, severity"
+    )
+    counts = _query_rows(sql, db_path)
+
+    sql = (
+        "SELECT time, event_type, severity, tag, score, message FROM historian_events "
+        f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
+        "ORDER BY time DESC LIMIT 20"
+    )
+    recent = []
+    for row in _query_rows(sql, db_path):
+        item = dict(row)
+        item["ts"] = iso(_row_time_to_dt(item.pop("time")))
+        recent.append(item)
+
     return {
         "start": iso(start),
         "end": iso(end),
-        "counts": [dict(row) for row in counts],
-        "recent": [dict(row) for row in recent],
+        "counts": counts,
+        "recent": recent,
     }
 
 
@@ -1980,14 +1745,14 @@ def build_historian_context(question: str, db_path: str | None = None) -> str:
                 "range_label": label,
                 "data": window_stats(tags, start, end, db_path),
             }
-    except sqlite3.Error as exc:
+    except Exception as exc:
         return (
             "HISTORIAN CONTEXT:\n"
             f"Historian query failed: {exc}. Use live telemetry only and say historical data is unavailable.\n"
         )
 
     return (
-        "HISTORIAN CONTEXT (queried from local SQLite historian; treat as ground truth):\n"
+        "HISTORIAN CONTEXT (queried from the InfluxDB historian; treat as ground truth):\n"
         f"{json.dumps(result, indent=2, default=str)}\n\n"
         "Historian response rules: cite the queried time range, sample count when present, "
         "and say when there are no stored samples. Do not invent missing historical values.\n"

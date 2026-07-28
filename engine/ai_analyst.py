@@ -108,8 +108,19 @@ from manual_sections import MAX_CHAT_ANSWER_WORDS, STATIC_CORE, route_manual
 # ============================================================
 # CONFIG
 # ============================================================
+import ssl
+
 BROKER = os.environ.get("MQTT_BROKER_HOST", "localhost")
-PORT   = 1883
+PORT_ENV = os.environ.get("MQTT_BROKER_PORT")
+USE_WSS = (
+    os.environ.get("MQTT_USE_WSS", "").lower() in ("true", "1", "yes")
+    or (BROKER != "localhost" and BROKER != "127.0.0.1" and "onrender.com" in BROKER)
+)
+
+if USE_WSS:
+    PORT = int(PORT_ENV) if PORT_ENV else 443
+else:
+    PORT = int(PORT_ENV) if PORT_ENV else 1883
 
 # Ollama settings
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
@@ -3505,7 +3516,12 @@ class AIAnalyst:
         # Use a unique client ID so a second analyst process or restart does not
         # kick the existing session off the broker mid-response.
         client_id = f"nexus_ai_analyst_{uuid.uuid4().hex[:8]}"
-        self.mqtt_client = mqtt.Client(client_id=client_id)
+        if USE_WSS:
+            self.mqtt_client = mqtt.Client(client_id=client_id, transport="websockets")
+            context = ssl.create_default_context()
+            self.mqtt_client.tls_set_context(context)
+        else:
+            self.mqtt_client = mqtt.Client(client_id=client_id)
         self.last_diagnosis_time = 0
         self.last_anomaly_score = 0
         self.last_oee_publish = 0
@@ -3946,6 +3962,8 @@ class AIAnalyst:
                     {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
                     for pi in brief.pid_issues
                 ]
+                diagnosis["source_event_type"] = "anomaly"
+                diagnosis["source_event_timestamp"] = str(payload.get("timestamp", ""))
                 self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis), qos=1)
                 self.memory.record_diagnosis(diagnosis)
                 print(f"[AI Analyst] ✅ Diagnosis published: {diagnosis.get('probable_cause', '?')}")
@@ -3979,6 +3997,8 @@ class AIAnalyst:
             if blocked:
                 print(f"[AI Analyst] 🛡 Safety policy blocked {len(blocked)} fallback item(s)")
             log_language_lint(fallback, "incident fallback")
+            fallback["source_event_type"] = "anomaly"
+            fallback["source_event_timestamp"] = str(payload.get("timestamp", ""))
             self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(fallback), qos=1)
             self.memory.record_diagnosis(fallback)
             print("[AI Analyst] ⚠ LLM unavailable — deterministic-only diagnosis published")
@@ -4079,6 +4099,9 @@ class AIAnalyst:
                     {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
                     for pi in brief.pid_issues
                 ]
+                diagnosis["source_event_type"] = "alert"
+                diagnosis["source_alert_tag"] = str(payload.get("tag", ""))
+                diagnosis["source_alert_timestamp"] = str(payload.get("timestamp", ""))
                 self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis), qos=1)
                 self.memory.record_diagnosis(diagnosis)
                 print(f"[AI Analyst] ✅ Diagnosis published: {diagnosis.get('probable_cause', '?')}")
@@ -4113,6 +4136,9 @@ class AIAnalyst:
             if blocked:
                 print(f"[AI Analyst] 🛡 Safety policy blocked {len(blocked)} alert fallback item(s)")
             log_language_lint(fallback, "alert fallback")
+            fallback["source_event_type"] = "alert"
+            fallback["source_alert_tag"] = str(payload.get("tag", ""))
+            fallback["source_alert_timestamp"] = str(payload.get("timestamp", ""))
             self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(fallback), qos=1)
             self.memory.record_diagnosis(fallback)
             print("[AI Analyst] ⚠ LLM unavailable — deterministic-only diagnosis published")

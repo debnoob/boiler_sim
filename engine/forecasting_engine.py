@@ -8,8 +8,20 @@ import os
 # ============================================================
 # MQTT CONFIG
 # ============================================================
+import ssl
+
 BROKER = os.environ.get("MQTT_BROKER_HOST", "localhost")
-PORT = 1883
+PORT_ENV = os.environ.get("MQTT_BROKER_PORT")
+USE_WSS = (
+    os.environ.get("MQTT_USE_WSS", "").lower() in ("true", "1", "yes")
+    or (BROKER != "localhost" and BROKER != "127.0.0.1" and "onrender.com" in BROKER)
+)
+
+if USE_WSS:
+    PORT = int(PORT_ENV) if PORT_ENV else 443
+else:
+    PORT = int(PORT_ENV) if PORT_ENV else 1883
+
 HEARTBEAT_TOPIC = "factory/pumphouse4/boiler/unit01/system/heartbeat"
 FORECAST_TOPIC  = "factory/pumphouse4/boiler/unit01/ai/forecast"
 
@@ -259,8 +271,19 @@ class MoiraiForecaster:
         }
         self.last_inference_time = 0.0
         
-        # FIXED: Added CallbackAPIVersion declaration to handle Paho-MQTT 2.x update requirements
-        self.mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id="nexus_moirai_forecaster")
+        if USE_WSS:
+            self.mqtt_client = mqtt.Client(
+                mqtt.CallbackAPIVersion.VERSION1,
+                client_id="nexus_moirai_forecaster",
+                transport="websockets"
+            )
+            context = ssl.create_default_context()
+            self.mqtt_client.tls_set_context(context)
+        else:
+            self.mqtt_client = mqtt.Client(
+                mqtt.CallbackAPIVersion.VERSION1,
+                client_id="nexus_moirai_forecaster"
+            )
         self.model, self.backend = load_moirai_model()
 
     # ── MQTT CALLBACKS ──────────────────────────────────────
