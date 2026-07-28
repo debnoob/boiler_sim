@@ -108,6 +108,7 @@ from manual_sections import MAX_CHAT_ANSWER_WORDS, STATIC_CORE, route_manual
 # ============================================================
 # CONFIG
 # ============================================================
+import socket
 import ssl
 
 BROKER = os.environ.get("MQTT_BROKER_HOST", "localhost")
@@ -243,6 +244,11 @@ THRESHOLDS = {
     "feedwater_ph_low": 7.5,
     "dissolved_oxygen_high": 50.0,
 }
+
+# How long a current-shift historian snapshot stays reusable. The dashboard
+# refreshes OEE every 3s, but the query behind it costs seconds and grows through
+# the shift, so re-running it per publish is what starved the MQTT loop.
+SHIFT_STATS_TTL_SECONDS = float(os.environ.get("SHIFT_STATS_TTL_SECONDS", "30"))
 
 OEE_RATED_STEAM_FLOW_KGHR = 2300.0
 OEE_RATED_EFFICIENCY_PCT = BASELINES["efficiency"]
@@ -3520,11 +3526,22 @@ class AIAnalyst:
             self.mqtt_client = mqtt.Client(client_id=client_id, transport="websockets")
             context = ssl.create_default_context()
             self.mqtt_client.tls_set_context(context)
+            # paho-mqtt doesn't set TCP_NODELAY itself. Over a WSS hop to Render,
+            # Nagle's algorithm can stall each small MQTT frame (PUBLISH/SUBSCRIBE
+            # are tens of bytes) tens-to-hundreds of ms — noticeable for a chat
+            # question needing several exchanges. Local-broker connections don't
+            # need this: negligible latency either way on localhost.
+            self.mqtt_client.on_socket_open = lambda client, userdata, sock: (
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            )
         else:
             self.mqtt_client = mqtt.Client(client_id=client_id)
         self.last_diagnosis_time = 0
         self.last_anomaly_score = 0
         self.last_oee_publish = 0
+        # Cached current-shift historian snapshot; see _resolve_shift_stats.
+        self._shift_stats_cache = None
+        self._shift_stats_lock = Lock()
         # Latest Moirai forecast (published by forecasting_engine over MQTT), used
         # to answer predictive "when will X reach Y" chat questions.
         self.latest_forecast = None
@@ -3543,6 +3560,11 @@ class AIAnalyst:
         # worker freed up. Separate from chat_pool so a slow feedback critic call
         # never delays a live question either.
         self.feedback_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-feedback")
+        # Periodic OEE snapshots get a single dedicated worker. They fire every 3s
+        # and a cache-miss refresh takes seconds, so on the shared pool several
+        # could sit blocked on the shift-stats lock at once and starve autonomous
+        # diagnosis. One worker also means refreshes serialize naturally.
+        self.oee_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ai-oee")
         self.diagnosis_lock = Lock()
 
         # ── Autonomous closed-loop controller state ─────────────────────
@@ -3666,11 +3688,20 @@ class AIAnalyst:
         }
 
     def publish_current_oee(self):
-        """Publish current-shift OEE periodically for dashboard pages."""
+        """Publish current-shift OEE periodically for dashboard pages.
+
+        Called from the MQTT network callback on every heartbeat, so the cheap
+        rate check happens inline and only the actual snapshot work is handed to
+        the worker pool. Blocking here stalls the whole MQTT loop — including
+        reading the operator's next chat question off the socket.
+        """
         now = time.time()
         if now - self.last_oee_publish < 3.0:
             return
         self.last_oee_publish = now
+        self._submit_task("oee_publish", self._publish_current_oee_now, pool=self.oee_pool)
+
+    def _publish_current_oee_now(self):
         stats, shift_start, shift_end, shift_label, data_source = self._resolve_shift_stats()
         payload = self._oee_snapshot_payload(
             stats, shift_start, shift_end, shift_label, data_source, payload_type="oee_update"
@@ -4951,12 +4982,47 @@ class AIAnalyst:
         Prefers the historian (true full-shift window, survives restarts); falls
         back to the in-memory since-boot stats when no historian data is present.
         Returns (stats, shift_start, shift_end, shift_label, data_source).
+
+        Result is cached for SHIFT_STATS_TTL_SECONDS. The historian query behind
+        this walks the whole shift so far — measured at 4s and growing through
+        the shift — while publish_current_oee wants a snapshot every 3s. Without
+        the cache the analyst spends more time querying than it has between
+        queries, and everything else (chat included) queues behind it. Under the
+        old local-SQLite historian the same call was ~10-50ms, which is why this
+        only became a problem after the InfluxDB migration.
         """
         now_local = datetime.now().astimezone()
         shift_start, shift_end, shift_label = current_shift_window(now_local)
         window_end = min(now_local, shift_end)
         planned_seconds = (window_end - shift_start).total_seconds()
 
+        # One in-flight query at a time: without the lock, a chat-driven call and
+        # the periodic OEE publish both miss the cache and both hit the historian.
+        with self._shift_stats_lock:
+            cached = self._shift_stats_cache
+            if (
+                cached is not None
+                and cached["shift_start"] == shift_start
+                and time.time() - cached["fetched_at"] < SHIFT_STATS_TTL_SECONDS
+            ):
+                stats, data_source = cached["stats"], cached["data_source"]
+                return stats, shift_start, shift_end, shift_label, data_source
+
+            result = self._query_shift_stats(
+                shift_start, shift_end, shift_label, window_end, planned_seconds
+            )
+            self._shift_stats_cache = {
+                "shift_start": shift_start,
+                "fetched_at": time.time(),
+                "stats": result[0],
+                "data_source": result[4],
+            }
+            return result
+
+    def _query_shift_stats(
+        self, shift_start, shift_end, shift_label, window_end, planned_seconds
+    ):
+        """Uncached historian read behind _resolve_shift_stats."""
         if fetch_telemetry_window is not None and count_events_window is not None:
             try:
                 rows = fetch_telemetry_window(shift_start, window_end)

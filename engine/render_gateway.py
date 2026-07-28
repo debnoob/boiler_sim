@@ -14,6 +14,20 @@ import threading
 LOCAL_MOSQUITTO_PORT = 9001
 
 
+def _disable_nagle(sock):
+    """MQTT is a chatty small-frame protocol (CONNECT/SUBSCRIBE/PUBLISH/PINGREQ
+    are each a few dozen bytes). Without TCP_NODELAY, Nagle's algorithm on this
+    relay's writes can stall each small frame tens-to-hundreds of ms waiting to
+    coalesce with more data — and every message crosses two relayed hops here
+    (client->gateway, gateway->mosquitto), so the stall can happen twice per
+    round trip. That compounds badly for an operator chat question, which needs
+    several MQTT exchanges in sequence."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 def forward_stream(source, destination):
     try:
         while True:
@@ -48,8 +62,11 @@ def handle_client(client_sock):
 
         # Check if this is a WebSocket upgrade request
         if "upgrade: websocket" in request_str.lower():
+            _disable_nagle(client_sock)
+
             # Connect to Mosquitto WebSockets listener
             mosq_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            _disable_nagle(mosq_sock)
             mosq_sock.connect(("127.0.0.1", LOCAL_MOSQUITTO_PORT))
 
             # Start bi-directional byte relaying

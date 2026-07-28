@@ -273,7 +273,6 @@ class MoiraiForecaster:
         
         if USE_WSS:
             self.mqtt_client = mqtt.Client(
-                mqtt.CallbackAPIVersion.VERSION1,
                 client_id="nexus_moirai_forecaster",
                 transport="websockets"
             )
@@ -281,7 +280,6 @@ class MoiraiForecaster:
             self.mqtt_client.tls_set_context(context)
         else:
             self.mqtt_client = mqtt.Client(
-                mqtt.CallbackAPIVersion.VERSION1,
                 client_id="nexus_moirai_forecaster"
             )
         self.model, self.backend = load_moirai_model()
