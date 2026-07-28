@@ -14,7 +14,11 @@ import os
 # MQTT Config
 BROKER = os.environ.get("MQTT_BROKER_HOST", "localhost")
 PORT = 1883
-TOPIC_SUB = "factory/pumphouse4/boiler/unit01/heartbeat"
+# The engine publishes on .../unit01/system/heartbeat (boiler_engine.py:81), as
+# do ai_analyst, forecasting_engine and historian_service. This module was the
+# lone outlier subscribing to .../unit01/heartbeat, so it received nothing,
+# published nothing, and every shift report read anomaly_events = 0.
+TOPIC_SUB = "factory/pumphouse4/boiler/unit01/system/heartbeat"
 TOPIC_PUB = "factory/pumphouse4/boiler/unit01/ai/anomaly_score"
 
 # ML Config
