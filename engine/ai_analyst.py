@@ -248,7 +248,27 @@ THRESHOLDS = {
 # How long a current-shift historian snapshot stays reusable. The dashboard
 # refreshes OEE every 3s, but the query behind it costs seconds and grows through
 # the shift, so re-running it per publish is what starved the MQTT loop.
-SHIFT_STATS_TTL_SECONDS = float(os.environ.get("SHIFT_STATS_TTL_SECONDS", "30"))
+#
+# This also governs InfluxDB read volume, which matters on a metered plan: each
+# refresh scans the whole shift so far, so a 30s TTL was issuing ~2,880 full-shift
+# reads/day and exhausted the free-tier query quota on its own. Until the stats
+# are computed server-side, keep this generous — OEE is an 8h-shift metric, so
+# minutes of staleness are harmless.
+SHIFT_STATS_TTL_SECONDS = float(os.environ.get("SHIFT_STATS_TTL_SECONDS", "300"))
+
+# Exactly the tags compute_shift_stats_from_rows and _timeline_from_rows read.
+# Fetching the other 20 NUMERIC_TAGS moved ~3.4x more data per shift query for
+# nothing. Keep in sync with those two functions — an omitted tag does not raise,
+# it silently takes the `.get()` default and changes the numbers.
+SHIFT_STATS_TAGS = [
+    "flame_status",
+    "safety_valve",
+    "steam_pressure",
+    "steam_temperature",
+    "drum_level",
+    "steam_flow",
+    "efficiency",
+]
 
 OEE_RATED_STEAM_FLOW_KGHR = 2300.0
 OEE_RATED_EFFICIENCY_PCT = BASELINES["efficiency"]
@@ -3481,7 +3501,9 @@ def build_consumption_answer(question):
     now_dt = datetime.now().astimezone()
     start, end, label = _consumption_window(question, now_dt)
     try:
-        rows = fetch_telemetry_window(start, end)
+        # _totalize_flows only ever reads the tags it is handed, so fetch exactly
+        # those — a "today" window is up to 86,400 rows.
+        rows = fetch_telemetry_window(start, end, tags=tags)
     except Exception as e:
         print(f"[AI Analyst] Consumption query failed ({e})")
         return None
@@ -3782,7 +3804,7 @@ class AIAnalyst:
             if fetch_telemetry_window is None or count_events_window is None:
                 break
             try:
-                rows = fetch_telemetry_window(start, end)
+                rows = fetch_telemetry_window(start, end, tags=SHIFT_STATS_TAGS)
                 if not rows:
                     shifts.append({
                         "type": "oee_shift",
@@ -5042,7 +5064,9 @@ class AIAnalyst:
         """Uncached historian read behind _resolve_shift_stats."""
         if fetch_telemetry_window is not None and count_events_window is not None:
             try:
-                rows = fetch_telemetry_window(shift_start, window_end)
+                rows = fetch_telemetry_window(
+                    shift_start, window_end, tags=SHIFT_STATS_TAGS
+                )
                 if rows:
                     events = count_events_window(shift_start, window_end)
                     stats = compute_shift_stats_from_rows(
@@ -5072,7 +5096,7 @@ class AIAnalyst:
             print("[AI Analyst] Historian unavailable — cannot build historical shift report")
             return None, "unavailable"
         try:
-            rows = fetch_telemetry_window(start, end)
+            rows = fetch_telemetry_window(start, end, tags=SHIFT_STATS_TAGS)
             if not rows:
                 return None, "historian"
             events = count_events_window(start, end)

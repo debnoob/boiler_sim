@@ -290,14 +290,31 @@ def _float_or_none(value: Any) -> float | None:
 # SHIFT-WINDOW QUERIES (feed the end-of-shift report for a real 8h shift)
 # ============================================================
 def fetch_telemetry_window(
-    start: datetime, end: datetime, db_path: str | None = None
+    start: datetime,
+    end: datetime,
+    db_path: str | None = None,
+    tags: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Return telemetry_raw rows in [start, end) as dicts with an epoch timestamp
     and a tag map, ordered oldest-first. Used to recompute shift OEE/uptime for
     the true shift window (survives analyst restarts). start/end are tz-aware.
+
+    `tags` restricts which numeric columns are fetched. Pass exactly what the
+    caller reads: this is a 1Hz table, so an 8h window is ~28,800 rows and every
+    unused column is that many values pulled across the network and boxed into
+    Python for nothing. Defaults to all of NUMERIC_TAGS for callers that genuinely
+    need everything.
+
+    CAUTION: consumers read tags with `.get(name, default)`, so a column omitted
+    here does not raise — it silently falls back to the default and quietly
+    changes the answer. Only narrow this when you have checked what the caller
+    actually reads.
     """
-    cols = ", ".join(NUMERIC_TAGS)
+    wanted = [t for t in tags if t in NUMERIC_TAGS] if tags else list(NUMERIC_TAGS)
+    if not wanted:
+        wanted = list(NUMERIC_TAGS)
+    cols = ", ".join(wanted)
     sql = (
         f"SELECT time, mode, {cols} FROM telemetry_raw "
         f"WHERE time >= {_ts_literal(start)} AND time < {_ts_literal(end)} "
@@ -308,7 +325,7 @@ def fetch_telemetry_window(
         rows.append({
             "ts_epoch": _row_time_to_epoch(r["time"]),
             "mode": r.get("mode") or "NORMAL",
-            "tags": {tag: r.get(tag) for tag in NUMERIC_TAGS},
+            "tags": {tag: r.get(tag) for tag in wanted},
         })
     return rows
 
