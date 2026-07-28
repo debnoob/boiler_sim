@@ -43,6 +43,8 @@ try:
         answer_maintenance_priority_question,
         build_historian_context,
         fetch_telemetry_window,
+        shift_stats_window,
+        status_timeline_window,
         count_events_window,
         telemetry_coverage,
         event_timeline as historian_event_timeline,
@@ -58,6 +60,8 @@ except Exception:
     answer_maintenance_priority_question = None
     build_historian_context = None
     fetch_telemetry_window = None
+    shift_stats_window = None
+    status_timeline_window = None
     count_events_window = None
     telemetry_coverage = None
     historian_event_timeline = None
@@ -3801,11 +3805,13 @@ class AIAnalyst:
         for _ in range(limit - 1):
             start, end, label = current_shift_window(cursor)
             cursor = start - timedelta(minutes=1)
-            if fetch_telemetry_window is None or count_events_window is None:
+            if shift_stats_window is None or status_timeline_window is None:
                 break
             try:
-                rows = fetch_telemetry_window(start, end, tags=SHIFT_STATS_TAGS)
-                if not rows:
+                # Both aggregate server-side: this loop runs up to 14 times, and
+                # pulling raw rows per shift is what exhausted the read quota.
+                stats = shift_stats_window(start, end, (end - start).total_seconds())
+                if stats is None:
                     shifts.append({
                         "type": "oee_shift",
                         "timestamp": time.time(),
@@ -3816,14 +3822,10 @@ class AIAnalyst:
                         "empty": True,
                     })
                     continue
-                events = count_events_window(start, end)
-                stats = compute_shift_stats_from_rows(
-                    rows, (end - start).total_seconds(), events["alerts"], events["anomaly_episodes"]
-                )
                 item = self._oee_snapshot_payload(
                     stats, start, end, label, "historian", payload_type="oee_shift"
                 )
-                item["status_timeline"] = self._timeline_from_rows(rows)
+                item["status_timeline"] = status_timeline_window(start, end)
                 shifts.append(item)
             except Exception as e:
                 print(f"[AI Analyst] OEE history window failed ({e})")
@@ -5062,18 +5064,12 @@ class AIAnalyst:
         self, shift_start, shift_end, shift_label, window_end, planned_seconds
     ):
         """Uncached historian read behind _resolve_shift_stats."""
-        if fetch_telemetry_window is not None and count_events_window is not None:
+        if shift_stats_window is not None:
             try:
-                rows = fetch_telemetry_window(
-                    shift_start, window_end, tags=SHIFT_STATS_TAGS
-                )
-                if rows:
-                    events = count_events_window(shift_start, window_end)
-                    stats = compute_shift_stats_from_rows(
-                        rows, planned_seconds, events["alerts"], events["anomaly_episodes"]
-                    )
-                    print(f"[AI Analyst] Shift stats from historian: {len(rows)} samples "
-                          f"over {shift_label}")
+                stats = shift_stats_window(shift_start, window_end, planned_seconds)
+                if stats is not None:
+                    print(f"[AI Analyst] Shift stats from historian: "
+                          f"{stats['oee_samples']} samples over {shift_label}")
                     return stats, shift_start, shift_end, shift_label, "historian"
             except Exception as e:
                 print(f"[AI Analyst] Historian shift query failed ({e}) — using in-memory stats")
@@ -5092,18 +5088,14 @@ class AIAnalyst:
         Returns (stats, data_source).
         """
         planned_seconds = (end - start).total_seconds()
-        if fetch_telemetry_window is None or count_events_window is None:
+        if shift_stats_window is None:
             print("[AI Analyst] Historian unavailable — cannot build historical shift report")
             return None, "unavailable"
         try:
-            rows = fetch_telemetry_window(start, end, tags=SHIFT_STATS_TAGS)
-            if not rows:
+            stats = shift_stats_window(start, end, planned_seconds)
+            if stats is None:
                 return None, "historian"
-            events = count_events_window(start, end)
-            stats = compute_shift_stats_from_rows(
-                rows, planned_seconds, events["alerts"], events["anomaly_episodes"]
-            )
-            print(f"[AI Analyst] Historical shift stats: {len(rows)} samples "
+            print(f"[AI Analyst] Historical shift stats: {stats['oee_samples']} samples "
                   f"over {start.isoformat()} - {end.isoformat()}")
             return stats, "historian"
         except Exception as e:

@@ -97,6 +97,18 @@ TAG_ALIASES = {
     "heat_rate": ("heat rate", "heatrate"),
 }
 
+# OEE thresholds, duplicated from ai_analyst.py on purpose. ai_analyst imports
+# this module inside a try/except (so the analyst still runs with the historian
+# unavailable), which makes the reverse import circular. tests/test_shift_stats_
+# pushdown.py asserts these stay equal to ai_analyst's, so drift fails loudly.
+OEE_RATED_STEAM_FLOW_KGHR = 2300.0
+OEE_MIN_PRESSURE_BAR = 9.0
+OEE_MAX_PRESSURE_BAR = 12.0
+OEE_MIN_STEAM_TEMP_C = 170.0
+OEE_MAX_STEAM_TEMP_C = 195.0
+OEE_MIN_DRUM_LEVEL_MM = 280.0
+OEE_MAX_DRUM_LEVEL_MM = 600.0
+
 BASELINES = {
     "steam_pressure": 10.0,
     "steam_temperature": 180.0,
@@ -352,6 +364,260 @@ def telemetry_coverage(
         "first_local": _row_time_to_dt(row["first_ts"]).astimezone(local_tz()),
         "last_local": _row_time_to_dt(row["last_ts"]).astimezone(local_tz()),
     }
+
+
+def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, value))
+
+
+# Time-weighted shift aggregates, computed server-side.
+#
+# The Python original (ai_analyst.compute_shift_stats_from_rows) walks every raw
+# sample. At 1Hz an 8h shift is ~28,800 rows, and pulling those across the wire
+# every time the dashboard wanted an OEE number is what exhausted the InfluxDB
+# read quota. This returns ONE row instead.
+#
+# `dt` is the clamped gap to the previous sample — a first-order lag, not real
+# sequential state, so LAG() expresses it exactly. Every mass/time integral is
+# then SUM(<predicate> * dt) over that windowed subquery.
+_SHIFT_STATS_SQL = """
+WITH lagged AS (
+  SELECT time, mode, flame_status, safety_valve, steam_pressure,
+         steam_temperature, drum_level, steam_flow, efficiency,
+         LAG(time) OVER (ORDER BY time) AS prev_time,
+         MIN(CASE WHEN efficiency IS NOT NULL THEN time END) OVER () AS eff_first_time,
+         MAX(CASE WHEN efficiency IS NOT NULL THEN time END) OVER () AS eff_last_time
+  FROM telemetry_raw
+  WHERE time >= {start} AND time < {end}
+),
+w AS (
+  SELECT
+    COALESCE(NULLIF(mode, ''), 'NORMAL') AS mode_n,
+    flame_status, safety_valve, steam_pressure, steam_temperature,
+    drum_level, efficiency, time, eff_first_time, eff_last_time,
+    CASE
+      WHEN prev_time IS NULL THEN 1.0
+      WHEN date_part('epoch', time) - date_part('epoch', prev_time) < 0.0 THEN 0.0
+      WHEN date_part('epoch', time) - date_part('epoch', prev_time) > 5.0 THEN 5.0
+      ELSE date_part('epoch', time) - date_part('epoch', prev_time)
+    END AS dt,
+    CASE WHEN steam_flow > 0 THEN steam_flow ELSE 0.0 END AS steam_flow_pos
+  FROM lagged
+)
+SELECT
+  COUNT(*) AS samples,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 THEN 0 ELSE 1 END) AS flame_off,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 AND mode_n <> 'FAULT'
+           THEN dt ELSE 0.0 END) AS avail_s,
+  SUM(steam_flow_pos * dt / 3600.0) AS actual_kg,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 AND mode_n <> 'FAULT'
+           THEN steam_flow_pos * dt / 3600.0 ELSE 0.0 END) AS avail_kg,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 AND mode_n <> 'FAULT'
+           THEN {rated_flow} * dt / 3600.0 ELSE 0.0 END) AS rated_kg,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0
+            AND mode_n <> 'FAULT'
+            AND COALESCE(safety_valve, 0.0) = 0
+            AND steam_pressure    BETWEEN {p_lo} AND {p_hi}
+            AND steam_temperature BETWEEN {t_lo} AND {t_hi}
+            AND drum_level        BETWEEN {d_lo} AND {d_hi}
+           THEN steam_flow_pos * dt / 3600.0 ELSE 0.0 END) AS good_kg,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 AND mode_n <> 'FAULT'
+            AND efficiency IS NOT NULL THEN efficiency * dt ELSE 0.0 END) AS eff_weighted_sum,
+  SUM(CASE WHEN COALESCE(flame_status, 1.0) <> 0 AND mode_n <> 'FAULT'
+            AND efficiency IS NOT NULL THEN dt ELSE 0.0 END) AS eff_seconds,
+  MIN(efficiency) AS eff_min,
+  MAX(efficiency) AS eff_max,
+  MIN(CASE WHEN time = eff_first_time THEN efficiency END) AS eff_start,
+  MIN(CASE WHEN time = eff_last_time  THEN efficiency END) AS eff_end,
+  array_agg(DISTINCT mode_n) AS modes
+FROM w
+"""
+
+
+def shift_stats_window(
+    start: datetime,
+    end: datetime,
+    planned_seconds: float,
+    db_path: str | None = None,
+    alerts: dict[str, int] | None = None,
+    anomaly_events: int | None = None,
+) -> dict[str, Any] | None:
+    """
+    Shift snapshot for [start, end), computed in InfluxDB rather than by walking
+    raw rows in Python. Returns the SAME dict shape as
+    ai_analyst.compute_shift_stats_from_rows, or None when the window is empty
+    (callers already branch on falsy/None, matching the old `if rows:` check).
+
+    alerts/anomaly_events are fetched via count_events_window when not supplied,
+    so a caller can pass them in to avoid a duplicate event query.
+    """
+    sql = _SHIFT_STATS_SQL.format(
+        start=_ts_literal(start),
+        end=_ts_literal(end),
+        rated_flow=OEE_RATED_STEAM_FLOW_KGHR,
+        p_lo=OEE_MIN_PRESSURE_BAR, p_hi=OEE_MAX_PRESSURE_BAR,
+        t_lo=OEE_MIN_STEAM_TEMP_C, t_hi=OEE_MAX_STEAM_TEMP_C,
+        d_lo=OEE_MIN_DRUM_LEVEL_MM, d_hi=OEE_MAX_DRUM_LEVEL_MM,
+    )
+    rows = _query_rows(sql, db_path)
+    if not rows:
+        return None
+    r = rows[0]
+
+    samples = int(r.get("samples") or 0)
+    if samples == 0:
+        return None
+
+    # Every SUM() is NULL over zero qualifying rows, so coalesce on the way in.
+    def f(key):
+        v = r.get(key)
+        return 0.0 if v is None else float(v)
+
+    def opt(key):
+        """MIN/MAX(efficiency) legitimately stay None when nothing qualifies."""
+        v = r.get(key)
+        if v is None:
+            return None
+        try:
+            if math.isnan(float(v)):
+                return None
+        except (TypeError, ValueError):
+            return None
+        return float(v)
+
+    flame_off = int(r.get("flame_off") or 0)
+    avail_s = f("avail_s")
+    actual_kg = f("actual_kg")
+    avail_kg = f("avail_kg")
+    rated_kg = f("rated_kg")
+    good_kg = f("good_kg")
+    eff_weighted_sum = f("eff_weighted_sum")
+    eff_seconds = f("eff_seconds")
+
+    rated_efficiency = BASELINES["efficiency"]
+    planned = max(planned_seconds, 0.0)
+    uptime_pct = 100.0 if samples == 0 else 100.0 * (1 - flame_off / samples)
+    availability = avail_s / planned if planned > 0 else 0.0
+    avg_efficiency = eff_weighted_sum / eff_seconds if eff_seconds > 0 else 0.0
+    performance = avg_efficiency / rated_efficiency if rated_efficiency > 0 else 0.0
+    quality = good_kg / avail_kg if avail_kg > 0 else 0.0
+    load_utilization = avail_kg / rated_kg if rated_kg > 0 else 0.0
+    availability = _clamp(availability)
+    performance = _clamp(performance)
+    quality = _clamp(quality)
+    load_utilization = _clamp(load_utilization, 0.0, 1.5)
+    hours, rem = divmod(int(planned), 3600)
+    minutes = rem // 60
+
+    modes = r.get("modes")
+    modes_seen = sorted({str(m) for m in modes if m is not None}) if modes is not None else []
+
+    if alerts is None or anomaly_events is None:
+        events = count_events_window(start, end, db_path)
+        if alerts is None:
+            alerts = events["alerts"]
+        if anomaly_events is None:
+            anomaly_events = events["anomaly_episodes"]
+
+    return {
+        "shift_duration": f"{hours}h {minutes:02d}m",
+        "uptime_pct": round(uptime_pct, 1),
+        "oee_samples": samples,
+        "oee": {
+            "availability": round(availability, 4),
+            "performance": round(performance, 4),
+            "quality": round(quality, 4),
+            "oee": round(availability * performance * quality, 4),
+            "planned_seconds": round(planned, 1),
+            "available_seconds": round(avail_s, 1),
+            "avg_efficiency_pct": round(avg_efficiency, 2),
+            "rated_efficiency_pct": rated_efficiency,
+            "load_utilization": round(load_utilization, 4),
+            "actual_steam_kg": round(actual_kg, 2),
+            "available_steam_kg": round(avail_kg, 2),
+            "rated_steam_kg": round(rated_kg, 2),
+            "good_steam_kg": round(good_kg, 2),
+            "rated_steam_flow_kg_hr": OEE_RATED_STEAM_FLOW_KGHR,
+            "good_steam_limits": {
+                "pressure_bar": [OEE_MIN_PRESSURE_BAR, OEE_MAX_PRESSURE_BAR],
+                "steam_temp_c": [OEE_MIN_STEAM_TEMP_C, OEE_MAX_STEAM_TEMP_C],
+                "drum_level_mm": [OEE_MIN_DRUM_LEVEL_MM, OEE_MAX_DRUM_LEVEL_MM],
+            },
+        },
+        "anomaly_events": anomaly_events,
+        "alerts": dict(alerts),
+        "efficiency": {
+            "start": opt("eff_start"),
+            "end": opt("eff_end"),
+            "min": opt("eff_min"),
+            "max": opt("eff_max"),
+        },
+        "modes_seen": modes_seen,
+    }
+
+
+# Operating-state timeline, collapsed server-side.
+#
+# Mirrors ai_analyst._timeline_from_rows: classify each sample, then collapse
+# consecutive runs of the same state into one segment. That is a gaps-and-islands
+# problem — LAG() marks where the state changes, a running SUM turns those marks
+# into a group id, and each group becomes one segment. Doing it here means the
+# OEE history panel pulls a handful of segments per shift instead of ~28,800 rows.
+#
+# The threshold/NULL semantics deliberately mirror the Python: efficiency IS NULL
+# falls through to ELSE, exactly as _as_float(nan, 87.0) < 82.0 is False.
+_STATUS_TIMELINE_SQL = """
+WITH s AS (
+  SELECT time,
+    CASE
+      WHEN COALESCE(NULLIF(mode,''),'NORMAL') = 'FAULT'
+        OR COALESCE(flame_status, 1.0) = 0        THEN 'downtime'
+      WHEN COALESCE(NULLIF(mode,''),'NORMAL') = 'CRITICAL'
+        OR COALESCE(safety_valve, 0.0) <> 0       THEN 'critical'
+      WHEN COALESCE(NULLIF(mode,''),'NORMAL') = 'DEGRADING'
+        OR efficiency < 82.0                      THEN 'slow'
+      ELSE 'production'
+    END AS state
+  FROM telemetry_raw
+  WHERE time >= {start} AND time < {end}
+),
+m AS (
+  SELECT time, state,
+    CASE WHEN LAG(state) OVER (ORDER BY time) IS NULL
+           OR LAG(state) OVER (ORDER BY time) <> state
+         THEN 1 ELSE 0 END AS is_new
+  FROM s
+),
+g AS (
+  SELECT time, state,
+    SUM(is_new) OVER (ORDER BY time ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS grp
+  FROM m
+)
+SELECT grp, state, MIN(time) AS start_time, MAX(time) AS end_time
+FROM g
+GROUP BY grp, state
+ORDER BY grp
+LIMIT 240
+"""
+
+
+def status_timeline_window(
+    start: datetime, end: datetime, db_path: str | None = None
+) -> list[dict[str, Any]]:
+    """
+    Operating-state segments for [start, end), same shape as
+    ai_analyst._timeline_from_rows: [{"state", "start", "end"}] with epoch floats,
+    capped at 240 segments.
+    """
+    sql = _STATUS_TIMELINE_SQL.format(start=_ts_literal(start), end=_ts_literal(end))
+    segments = []
+    for r in _query_rows(sql, db_path):
+        segments.append({
+            "state": r["state"],
+            "start": _row_time_to_epoch(r["start_time"]),
+            "end": _row_time_to_epoch(r["end_time"]),
+        })
+    return segments
 
 
 def count_events_window(
