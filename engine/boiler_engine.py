@@ -88,6 +88,12 @@ TOPICS = {
 
 # Topic the engine listens on for inbound AI control commands
 CONTROL_TOPIC_FILTER = f"{BASE}/control/#"
+SCENARIO_CONTROL_TOPIC = f"{BASE}/control/scenario"
+SCENARIOS = {
+    "normal", "ideal", "degrading", "critical", "fault",
+    "corrosion", "flue_blockage", "damper_fault",
+}
+FRONTEND_SCENARIOS = {"normal", "ideal", "degrading"}
 
 # ============================================================
 # PID CONTROLLER
@@ -846,13 +852,42 @@ class NexusMQTTPublisher:
         self.connected = False
 
     def on_message(self, client, userdata, msg):
-        """Inbound AI control commands on factory/pumphouse4/boiler/control/#."""
+        """Inbound commands on factory/pumphouse4/boiler/control/#."""
         try:
             payload = json.loads(msg.payload.decode())
-            if "/control/" in msg.topic:
+            if msg.topic == SCENARIO_CONTROL_TOPIC:
+                self.apply_scenario_control(payload)
+            elif "/control/" in msg.topic:
                 self.apply_control(payload)
         except Exception as e:
             print(f"[{self.timestamp()}] ✗ Control message error: {e}")
+
+    def switch_scenario(self, scenario, reset_state=False):
+        """Apply the same scenario transition for MQTT and keyboard controls."""
+        if scenario not in SCENARIOS:
+            return False
+
+        self.scenario = scenario
+        self.scenario_tick = 0
+
+        if scenario == "ideal":
+            self.reset_to_clean_operation(reset_state=True)
+        elif scenario in {"normal", "corrosion"}:
+            self.reset_to_clean_operation(reset_state=reset_state)
+
+        return True
+
+    def apply_scenario_control(self, payload):
+        """Apply an operator scenario command without engaging AI autopilot."""
+        scenario = payload.get("scenario") if isinstance(payload, dict) else None
+        scenario = scenario.strip().lower() if isinstance(scenario, str) else ""
+        if scenario not in FRONTEND_SCENARIOS:
+            print(f"[{self.timestamp()}] ✗ Rejected scenario command: {scenario or '<missing>'}")
+            return False
+
+        self.switch_scenario(scenario)
+        print(f"[{self.timestamp()}] ▶ Scenario command applied: {scenario.upper()}")
+        return True
 
     def apply_control(self, payload):
         """
@@ -1182,58 +1217,43 @@ class NexusMQTTPublisher:
                     if not cmd:
                         continue
                     if cmd == 'n':
-                        self.scenario = "normal"
-                        self.scenario_tick = 0
-                        self.reset_to_clean_operation(reset_state=False)
+                        self.switch_scenario("normal")
                         print(f"\n>>> Switched to NORMAL operation\n")
                         sys.stdout.flush()
                     elif cmd == 'i':
-                        self.scenario = "ideal"
-                        self.scenario_tick = 0
-                        self.reset_to_clean_operation(reset_state=True)
+                        self.switch_scenario("ideal")
                         print(f"\n>>> IDEAL MODE — no faults, no degradation, neutral environment, stable load\n")
                         sys.stdout.flush()
                     elif cmd == 's':
-                        self.scenario = "normal"
-                        self.scenario_tick = 0
-                        self.reset_to_clean_operation(reset_state=True)
+                        self.switch_scenario("normal", reset_state=True)
                         print(f"\n>>> STOPPED — Switched back to NORMAL simulation\n")
                         sys.stdout.flush()
                     elif cmd == 'd':
-                        self.scenario = "degrading"
-                        self.scenario_tick = 0
+                        self.switch_scenario("degrading")
                         print(f"\n>>> Switched to DEGRADING mode — watch efficiency drop\n")
                         sys.stdout.flush()
                     elif cmd == 'c':
-                        self.scenario = "critical"
-                        self.scenario_tick = 0
+                        self.switch_scenario("critical")
                         print(f"\n>>> Switched to CRITICAL mode — drum level dropping\n")
                         sys.stdout.flush()
                     elif cmd == 'f':
-                        self.scenario = "fault"
-                        self.scenario_tick = 0
+                        self.switch_scenario("fault")
                         print(f"\n>>> FAULT INJECTED — flame failure + ESD\n")
                         sys.stdout.flush()
                     elif cmd == 'k':
-                        self.scenario = "corrosion"
-                        self.scenario_tick = 0
-                        self.reset_to_clean_operation(reset_state=False)
+                        self.switch_scenario("corrosion")
                         print(f"\n>>> CORROSION INJECTED — chemistry excursion, wall loss, then tube leak\n")
                         sys.stdout.flush()
                     elif cmd == 'h':
-                        self.scenario = "flue_blockage"
-                        self.scenario_tick = 0
+                        self.switch_scenario("flue_blockage")
                         print(f"\n>>> FLUE PATH BLOCKAGE INJECTED — draft will degrade without fuel trip\n")
                         sys.stdout.flush()
                     elif cmd == 'm':
-                        self.scenario = "damper_fault"
-                        self.scenario_tick = 0
+                        self.switch_scenario("damper_fault")
                         print(f"\n>>> STACK DAMPER FAULT INJECTED — command/actual mismatch active\n")
                         sys.stdout.flush()
                     elif cmd == 'r':
-                        self.scenario = "normal"
-                        self.scenario_tick = 0
-                        self.reset_to_clean_operation(reset_state=True)
+                        self.switch_scenario("normal", reset_state=True)
                         print(f"\n>>> System RESET — back to normal\n")
                         sys.stdout.flush()
                     elif cmd == 'q':
