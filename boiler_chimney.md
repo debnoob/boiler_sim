@@ -48,7 +48,7 @@ Main source files:
   compact physics brief for the LLM.
 - `engine/ai_analyst.py`: MQTT event handler, diagnosis debounce, Groq JSON
   incident cards, operator chat, historian-aware answers, and shift reports.
-- `engine/historian_client.py`: SQLite raw telemetry and rollups.
+- `engine/historian_client.py`: InfluxDB Cloud Serverless raw telemetry queries.
 - `engine/forecasting_engine.py`: Moirai 2 forecast bands for tube health,
   efficiency, and steam pressure.
 - `frontend/`: Next.js dashboard with overview, boiler scene, incidents,
@@ -157,7 +157,8 @@ not invent a separate cause.
 
 ### Historian and forecasting
 
-The historian stores typed raw telemetry plus rollups in local SQLite. Forecasts
+The historian stores typed raw telemetry in InfluxDB Cloud Serverless, queried
+via SQL on read (no pre-aggregated rollups). Forecasts
 use Moirai 2 or a statistical fallback. The Moirai adapter pads early histories
 to its configured context window and maps the model's native quantiles to p10,
 p50, and p90 bands.

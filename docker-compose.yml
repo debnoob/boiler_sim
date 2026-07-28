@@ -57,10 +57,10 @@ services:
     command: python engine/historian_service.py
     environment:
       - MQTT_BROKER_HOST=broker
-      - HISTORIAN_DB_PATH=/app/historian/nexus_historian.db
-      - HISTORIAN_RETENTION_DAYS=92
-    volumes:
-      - historian-data:/app/historian
+      - INFLUX_HOST=${INFLUX_HOST:-}
+      - INFLUX_TOKEN=${INFLUX_TOKEN:-}
+      - INFLUX_DATABASE=${INFLUX_DATABASE:-nexus_historian}
+      - HISTORIAN_RETENTION_DAYS=30
     depends_on:
       - broker
     restart: unless-stopped
@@ -97,6 +97,9 @@ services:
       - GROQ_CRITIC_MODEL=${GROQ_CRITIC_MODEL:-qwen/qwen3.6-27b}
       - GROQ_CRITIC_TEMPERATURE=${GROQ_CRITIC_TEMPERATURE:-0.1}
       - AI_LEARNING_DB_PATH=/app/historian/ai_learning_memory.db
+      - INFLUX_HOST=${INFLUX_HOST:-}
+      - INFLUX_TOKEN=${INFLUX_TOKEN:-}
+      - INFLUX_DATABASE=${INFLUX_DATABASE:-nexus_historian}
     volumes:
       - historian-data:/app/historian
     extra_hosts:

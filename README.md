@@ -75,7 +75,7 @@ python engine/anomaly_detector.py
 export GROQ_API_KEY="your-key-here"     # or configure Ollama in .env
 python engine/ai_analyst.py
 
-# Optional Terminal 4 — local historian (90+ days of telemetry in SQLite)
+# Optional Terminal 4 — historian (telemetry stored in InfluxDB Cloud Serverless)
 python engine/historian_service.py
 ```
 
@@ -298,16 +298,18 @@ The chat panel has a CSS `@property` animated conic-gradient border (`border-spi
 
 ---
 
-## Local Historian
+## Historian
 
-`engine/historian_service.py` is the default no-Docker historian path. It
-subscribes to the boiler heartbeat, alerts, anomaly score, diagnosis, and
-control-action topics, then stores them in SQLite at
-`historian/nexus_historian.db`.
+`engine/historian_service.py` subscribes to the boiler heartbeat, alerts,
+anomaly score, diagnosis, and control-action topics, then writes them into
+InfluxDB Cloud Serverless.
 
-- Default retention is 92 days, configurable with `HISTORIAN_RETENTION_DAYS`.
-- Database path is configurable with `HISTORIAN_DB_PATH`.
+- Configure `INFLUX_HOST`, `INFLUX_TOKEN`, and `INFLUX_DATABASE` (see
+  `.env.example`).
+- Retention is enforced by the InfluxDB database's own configured retention
+  period (30 days on the free tier), not by application code.
+  `HISTORIAN_RETENTION_DAYS` is informational only (startup banner).
 - The AI analyst uses `engine/historian_client.py` to answer historical chat
   questions through safe query functions, not free-form SQL.
-- Docker Compose includes an optional `historian` service if you later want to
-  run the whole stack containerized.
+- Docker Compose includes an optional `historian` service if you want to run
+  the whole stack containerized.
